@@ -2,6 +2,7 @@
 #!/bin/bash
 
 mirapt() {
+startapt
 daoroot $1
 mkdir -p $ML/mirror-$JC/$FWQ
 
@@ -41,12 +42,12 @@ apt install apt-mirror;fi
 apt-mirror
 done
 umount $ML/mirror-$JC/$FWQ
-mkdir -p $ML/.deb/$JC
+mkdir -p /home/okapps/.ftp/$JC
 chown -R okapps:okapps $ML
 chmod -R 755 $ML
-mkdir -p $ML/.deb/$JC
+mkdir -p /home/okapps/.ftp/$JC
 for d in $(find $ML/mirror-$JC/ -name "*.deb") ;do
-[ ! -f $ML/$JC/.look/$(basename $d).look -a -d "$ML/mirror-$JC" -a "$LX" == "app" ] && cp -rf $d $ML/.deb/$JC/
+[ ! -f $ML/$JC/.look/$(basename $d).look -a -d "$ML/mirror-$JC" -a "$LX" == "app" ] && cp -rf $d /home/okapps/.ftp/$JC/
 done
 jlapt
 }
@@ -79,7 +80,8 @@ esac
 done
 down=1
 for c in *.down ;do
-cat $e >>down-$down.sh
+cat "$c" >>down-$down.sh
+rm "$c" -rf
 down=$(expr $down + 1)
 [ "$down" == 6 ]&& down=1
 done
@@ -241,7 +243,7 @@ cp .$JC-linux.sub $HOME/.okapps-key.sub
 gpg --import .$JC-linux.sub ;fi
 
 yuan=""
-scdeb $ML/.deb/$JC/*
+scdeb /home/okapps/.ftp/$JC/*
 rm $JC/info -rf
 
 case $LX in
@@ -281,7 +283,7 @@ if [ ! -f ~/.ssh/\$(basename \$0 ) ];then
 ssh-copy-id $SSHFWQ -p 22
 cp \$0 ~/.ssh/\$(basename \$0 ) ;fi
 for a in "\$@" ;do
-scp -P 22 \$a $SSHFWQ:$ML/.deb/$JC/\$(basename \$a);;
+scp -P 22 \$a $SSHFWQ:/home/okapps/.ftp/$JC/\$(basename \$a);;
 done
 ssh $SSHFWQ bash okapps build &
 shell
@@ -317,8 +319,9 @@ arch=$(echo $(dpkg-deb --info $a|grep "Architecture:"|sed -e 's/.*://g'|tr -d '\
 case "$arch" in
 *x64*|*amd64*|*all*) cpu=amd64;;
 *ia32*|*i386*) cpu=i386;;
-*arm*) cpu=arm64;;
+*arm64*|*aarch64*) cpu=arm64;;
 *mips*) cpu=loongson;;
+*)cpu=other ;;
 esac
 if [ ! -z "$cpu" ];then
 mkdir -p $ML/$JC/deb-$cpu
@@ -358,14 +361,14 @@ cd "$DQML"
 for a in $@ ;do
 if [ -f "$a" ];  then
 case $a in
-sign.*|signed_*|*_uos_*|org.*|com.*|cn.*) ;;
-*/sign.*|*/signed_*|*/org.*|*/com.*|*/cn.*);;
+sign.*|signed_*|*_uos_*|org.*|com.*|cn.*|im.*) ;;
+*/sign.*|*/signed_*|*/org.*|*/com.*|*/cn.*|*im.*);;
 *.deb)name=$(echo $(dpkg-deb --info $a|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
 ver=$(echo $(dpkg-deb --info $a|grep "Version:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
 arch=$(echo $(dpkg-deb --info $a|grep "Architecture:"|sed -e 's/.*://g'|tr -d '\r'))
-[ -f "$ML/$JC/.appid-$name" ] && . "$ML/$JC/.appid-$name"
+[ -f "/etc/okapps.d/appid-$name" ] && . "/etc/okapps.d/appid-$name"
 [ -z "$appid" ]&& echo "请输入属性和组织名，如“com redflag-linux”" && read  aa ab
-[ ! -z "$ab" ] && appid="$aa.$ab" && echo "appid=$appid">"$ML/$JC/.appid-$name"
+[ ! -z "$ab" ] && appid="$aa.$ab" && echo "appid=$appid">"/etc/okapps.d/appid-$name"
 [ -z "$appid" ] && exit
 case "$arch" in
 *x64*|*amd64*) arch=amd64;;
@@ -762,22 +765,31 @@ esac
 buildpkg  $! $a ;exit ;done
 }
 
-startinst() {
+startapt() {
+if  [ ! -d "$ML" ]; then
+daoroot
+mkdir -p  $ML
+mkdir -p /home/okapps/.ftp/$JC
+chown -R okapps:okapps $ML &
+chmod -R 755 $ML &
 if [ -d /etc/nginx/vhost ];then
-httpcnf=/etc/nginx/vhost/apt8010.conf
+httpcnf=/etc/nginx/vhost/apt-$JC.conf
+elif [ -d /etc/nginx/conf ];then
+httpcnf=/etc/nginx/conf/apt-$JC.conf
 else
-httpcnf=/etc/okapps-nginx.conf;fi
+httpcnf=/etc/okapps-.d/$JC-nginx.conf;fi
 tee <<nginxcf>$httpcnf
 server
     {
-        listen 80;
+        listen $DK;
+        listen [::]:$DK;
         server_name $BJFWQ;
         root $ML;
 
         location / {
-            autoindex on;   
-            autoindex_exact_size off;   
-            autoindex_localtime on;   
+            autoindex on;
+            autoindex_exact_size off;
+            autoindex_localtime on;
         }
 
         location ~ .*\.(gif|jpg|jpeg|png|bmp|swf)$
@@ -793,6 +805,10 @@ server
         access_log off;
     }
 nginxcf
+fi
+}
+
+startinst() {
 tee <<service>/etc/init.d/okapps
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -827,18 +843,16 @@ esac
 chmod +x /bin/okapps
 chmod -R +w /home/okapps
 chown -R okapps:okapps /home/okapps
-mkdir -p $ML/.deb/$JC
-chown -R okapps:okapps $ML &
-chmod -R 755 $ML &
 apt install -y python3-pip
 pip3 install pyftpdlib
-if [ ! -f /home/.okappscnf ];then
-tee<<PASCNF>/home/.okappscnf
+if [ ! -f /etc/okapps.d/pw.cnf ];then
+
+tee<<PASCNF>/etc/okapps.d/pw.cnf
 $$apps
 $$apps
 PASCNF
 fi
-passwd okapps</home/.okappscnf
+passwd okapps</etc/okapps.d/pw.cnf
 }
 
 zidong() {
@@ -856,14 +870,14 @@ done
 }
 
 okftp() {
-if [ -f /home/.okftp.cnf ];then
-. /home/.okftp.cnf
+if [ -f /etc/okapps.d/.ftp.cnf ];then
+. /etc/okapps.d/.ftp.cnf
 else
 echo FTP user amd password:
 read yonghu mima
 [ -z "$mima" ] && okftp
 duankou=8501
-tee <<cnf>/home/.okftp.cnf
+tee <<cnf>/etc/okapps.d/.ftp.cnf
 yonghu=$yonghu
 mima=$mima
 duankou=8501
@@ -879,7 +893,7 @@ from pyftpdlib.servers import FTPServer
 
 def main():
     authorizer = DummyAuthorizer()
-    authorizer.add_user('$yonghu', '$mima', '$ML/.deb', perm='elradfmwM')
+    authorizer.add_user('$yonghu', '$mima', '/home/okapps/.ftp', perm='elradfmwM')
     authorizer.add_anonymous(os.getcwd())
 
     # Instantiate FTP handler class
@@ -900,6 +914,9 @@ pyftp
 sudo -u okapps python3 /tmp/pyftp.py &
 
 }
+qklb() {
+echo > "$ML.LIST"
+}
 
 upfwq() {
 cd $ML
@@ -915,10 +932,12 @@ rm ./.up.look
 }
 
 cnf() {
-for cnf in $ML/.okapps* ;do
+for cnf in /etc/okapps.d/okapps* $ML/.okapps* ;do
 if [ -f $cnf ];then
 . $cnf
+[ ! -d "$ML" ]&& startapt
 $1 $2
+sleep 3
 fi
 done
 }
@@ -926,26 +945,10 @@ done
 daoroot() {
 if [ $(id -u) != 0 ];then
 cd "$DQML"
-if [ ! -f ~/.ssh/mm$(basename "$0").key ];then
 echo Sudo Password?
 read mm
-ka=$(echo $mm|base64 -i)
-kb=$(echo $(md5sum /etc/passwd)|base64 -i|sed -n '1p')
-kd=$(echo $(id;date +%m)|base64 -i|sed -n '1p')
-echo $kd$ka$kb|tr -d '[ |=|\-]'>~/.ssh/mm$(basename "$0").key ;fi
-pass="$(cat ~/.ssh/mm$(basename "$0").key)" 
-kb=$(echo $(md5sum /etc/passwd)|base64 -i|sed -n '1p')
-
-kd=$(echo $(id;date +%m)|base64 -i|sed -n '1p')
-pass=$(echo "$pass"|sed -e "s/$kd//g")
-echo "$pass=="|sed -e "s/$kb//g"|base64 -d|sudo -S bash "$0" "$@" 
-sleep 2
-if [ -f ~/.ssh/mm$(basename "$0").key.look ]; then
-rm -rf ~/.ssh/mm$(basename "$0").key.look ;else
-rm -rf ~/.ssh/mm$(basename "$0").key*;fi
+echo "$mm"|sudo -S bash "$0" "$@"
 exit
-elif [ -f ~/.ssh/mm$(basename "$0").key ]; then
-cp ~/.ssh/mm$(basename "$0").key ~/.ssh/mm$(basename "$0").key.look
 fi
 }
 
@@ -957,15 +960,16 @@ tee <<okcnf>/etc/okapps
 MC=OKLinux
 JC=lroapps
 LX=app
-ZZ=lroapps
+ZZ=okapps
 BB=2.0
 FWQ=
 TB=n
 DH=
 BJFWQ=okapps.oukan.online
 SSHFWQ="okapps@oukan.online"
+DK=80
 ML2=/home/wwwroot/$BJFWQ
-ML=/home/wwwroot/lroapps
+ML=/home/wwwroot/akapps
 JX="
 
 "
@@ -974,8 +978,8 @@ XZAPP="
 "
 okcnf
 . /etc/okapps
-mkdir -p $ML
-[ ! -f $ML/.okapps ] && cp /etc/okapps $ML/.okapps
+mkdir -p /etc/okapps.d
+[ ! -f /etc/okapps.d/okapps ] && cp /etc/okapps /etc/okapps.d/okapps
 fi
 DQML=$(pwd)
 [ -f ~/.gpgkeycnf ]&& . ~/.gpgkeycnf
@@ -990,7 +994,7 @@ uos) touos "$@" ;;
 build) cnf jlapt $2 & ;;
 rebuild)zhdeb "$2";;
 relib) cnf relib ;;
-down) echo > $ML/.DEB.LIST
+down)cnf qklb
 cnf xzdeb $2 & ;;
 mips)cnf zhdebarch $2 & ;;
 tb) cnf mirapt $2 & ;;
