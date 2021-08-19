@@ -1,9 +1,10 @@
 #!/bin/bash
 
-cnf() {
 remote=$1
 [ -z $remote ]&& remote=origin
-if [ -f ~/.gituserpass$1 ];then
+
+cnf() {
+if [ -f "$HONE/.gituserpass$1" ];then
   . ~/.gituserpass$1
 else
   echo Github User and Password?
@@ -44,7 +45,8 @@ lfastget|bin/*) ;;
 cp "$0" /bin/fastgit && chmod +x /bin/fastgit 
 fi ;;
 esac
-cnf
+
+#cnf "$1"
 echo 请输入更改摘要
 read jl
 git status
