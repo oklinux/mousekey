@@ -1,6 +1,6 @@
-
 #!/bin/bash
 
+cnf() {
 remote=$1
 [ -z $remote ]&& remote=origin
 if [ -f ~/.gituserpass$1 ];then
@@ -18,7 +18,10 @@ P=$P
 g=$g
 gitcnf
 fi
+export remote
+}
 
+pypass() {
 tee<<pyfile>/tmp/typ.py
 #!/usr/bin/python3
 import os,sys,	time
@@ -33,14 +36,18 @@ jp.type('$P')
 jp.press(Key.enter)
 jp.release(Key.enter)
 pyfile
-
-if [ $(id -u) == 0 ];then
-case "$0" in
-lrossh|/bin*) ;;
-*)cp "$0" /bin/fastgit && chmod +x /bin/fastgit ;;
-esac ;fi
 python3 /tmp/typ.py &
-
+}
+case "$0$1" in
+lfastget|bin/*) ;;
+*) if [ $(id -u) == 0 ];then
+cp "$0" /bin/fastgit && chmod +x /bin/fastgit 
+fi ;;
+esac
+cnf
+echo 请输入更改摘要
+read jl
 git status
-git commit -m 1
+git commit -m "$jl"
+git config --global credential.helper store
 git push -u $remote master
