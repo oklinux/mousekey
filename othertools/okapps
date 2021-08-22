@@ -821,8 +821,24 @@ tee <<service>/etc/init.d/okapps
 # Description:       Auto Start PPTP VPN By sjchenkan
 ### END INIT INFO
 export PATH=/bin:/sbin:$PATH
+
+zidong() {
+okapps ftp &
+while [ k == k ];do
+case $(date +%d) in
+*5|*1|*8) okapps down &
+sleep 3600 ;;
+esac
+case $(date +%H) in
+*1|*6)
+sudo -u okapps okapps build &;;
+esac
+sleep 600
+done
+}
+
 case "\$1" in
-start) /bin/okapps auto 2>&1 >tmp/vpnook.log & ;;
+start) zidong 2>&1 >/tmp/okapps.log & ;;
 stop) echo not stop ;;
 esac
 service
@@ -864,8 +880,11 @@ case $(date +%d) in
 *5|*1|*8) xzdeb &
 sleep 3600 ;;
 esac
-sudo -u okapps $0 build 2>&1 >/tmp/okapps.log &
-sleep 21600
+case $(date +%H) in
+*1|*6)
+sudo -u okapps $0 build 2>&1 >>/tmp/okapps.log &;;
+esac
+sleep 600
 done
 }
 
