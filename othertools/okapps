@@ -831,9 +831,9 @@ sleep 3600 ;;
 esac
 case $(date +%H) in
 *1|*6)
-sudo -u okapps okapps build &;;
+sudo -u okapps okapps build & ;;
 esac
-sleep 600
+sleep 3600
 done
 }
 
@@ -852,6 +852,7 @@ update-rc.d okapps enable
 elif type -p systemctl ;then
 systemctl enable okapps ;fi
 useradd okapps -m -s /bin/nologin
+mkdir -p /etc/okapps.d
 case "$0" in
 /*)cp "$0" /bin/okapps ;;
 *)cp "$DQML/$0" /bin/okapps ;;
@@ -884,7 +885,7 @@ case $(date +%H) in
 *1|*6)
 sudo -u okapps $0 build 2>&1 >>/tmp/okapps.log &;;
 esac
-sleep 600
+sleep 3600
 done
 }
 
