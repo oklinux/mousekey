@@ -80,15 +80,17 @@ esac
 done
 down=1
 for c in *.down ;do
+if [ -f "$c" ];then
 cat "$c" >>down-$down.sh
 rm "$c" -rf
 down=$(expr $down + 1)
 [ "$down" == 6 ]&& down=1
-done
+fi;done
 for c in down*.sh ;do
+if [ -f "$c" ];then
 echo "rm $c">>$c
 sh "$c" &
-done
+fi;done
 cd "$dq"
 }
 
