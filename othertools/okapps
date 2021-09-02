@@ -554,7 +554,7 @@ bashfile
 chmod +x usr/bin/$ename
 mv "$patha/electron" "$patha/$ename"
 break;done
-cp -rf "$dira/resources" "$patha"
+cp -rf "$dira/resources/app"* "$patha/resources"
 rm "$dira"/* -rf
 mv -f $patha/* $dira/
 rm -rf tmp
@@ -748,23 +748,23 @@ fi
 }
 
 
-buildpkg() {
+	buildpkg() {
 case $2 in
 *0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
 x86)arch=x86 debarch=amd64 rpmarch=x86_64 ;;
 arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
 mips64el)arch=mips64el debarch=mips64el rpmarch=mipsh64el ;;
 deb|rpm)pkg=$2 ;;
+e|electron)ui=e ;;
+n|nwjs)ui=n ;;
 esac
-case $3 in
-x86)arch=x86 debarch=amd64 rpmarch=x86_64 ;;
-arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
-mips64el)arch=mips64el debarch=mips64el rpmarch=mipsh64el ;;
-deb|rpm)pkg=$3 ;;
-esac
+done
+
 [ -z "$ver" ] && ver=11.0.0
 [ -z "$arch" ] && for a in x86 arm64 mips64el ;do
-buildpkg  $! $a ;exit ;done
+buildpkg  $1 $a deb 11.0.0 ;done
+
+[ "$ui" == e ]
 }
 
 startapt() {
