@@ -640,11 +640,13 @@ if [ ! -f "/var/down/electron-$arch.zip" ]; then
 case "$arch" in
 x64|arm64|ia32)
 ! wget -O "/var/down/electron-$arch.zip" \
-1https://mirrors.huaweicloud.com/electron/$ver/electron-v$ver-linux-$arch.zip &&\
-k! wget -O "/var/down/electron-$arch.zip" \
+https://mirrors.huaweicloud.com/electron/$ver/electron-v$ver-linux-$arch.zip &&\
+! wget -O "/var/down/electron-$arch.zip" \
 https://github.com/electron/electron/releases/download/v$ver/electron-v$vr-linux-$arch.zip &&\
 rm "/var/down/electron-$arch.zip" && exit ;;
 mip64el)
+! wget -O "/var/down/electron-$arch.zip" \
+https://mirrors.huaweicloud.com/electron/1.8.8/electron-v1.8.8-linux-mips64el.zip &&\
 ! wget -O "/var/down/electron-$arch.zip" \
 https://github.com/electron/electron/releases/download/v1.8.8/electron-v1.8.8-linux-$arch.zip &&\
 rm "/var/down/electron-$arch.zip" && exit ;;
@@ -654,21 +656,42 @@ fi
 
 down_n() {
 mckdir -p /var/down
-if [ ! -f "/var/down/nwjs-$arch.tar.gz" ]; then
+if [ ! -f "/var/down/nwjs-$arch.tar.gz" -o  ! -f "/var/down/nwjs-$arch.zip" ]; then
 case "$arch" in
 x64|arm64|ia32)
 ! wget -O "/var/down/nwjs-$arch.tar.gz" \
-1https://mirrors.huaweicloud.com/nwjs/v$ver/nwjs-v$ver-linux-$arch.tar.gz &&\
-k! wget -O "/var/down/nwjs-$arch.tar.gz" \
-https://github.com/nwjs/nw.js/releases/download/v$ver/nwjs-v$vr-linux-$arch.tar.gz &&\
-rm "/var/down/nwjs-$arch.tar.gz" && exit ;;
-mip64el)
+https://mirrors.huaweicloud.com/nwjs/v$ver/nwjs-v$ver-linux-$arch.tar.gz &&\
 ! wget -O "/var/down/nwjs-$arch.tar.gz" \
-https://github.com/nwjs/nwjs/releases/download/v$ver/nwjs-v$vr-linux-$arch.tar.gz &&\
-rm "/var/down/nwjs-$arch.tar.gz" && exit ;;
+https://github.com/nwjs/nw.js/releases/download/v$ver/nwjs-v$vr-linux-$arch.tar.gz &&\
+rm "/var/down/nwjs-$arch.tar.gz" && \
+! wget -O "/var/down/nwjs-$arch.zip" \
+https://mirrors.huaweicloud.com/nwjs/v$ver/nwjs-v$ver-linux-$arch.zip &&\
+! wget -O "/var/down/nwjs-$arch.zip" \
+https://github.com/nwjs/nw.js/releases/download/v$ver/nwjs-v$vr-linux-$arch.zip   &&\
+rm "/var/down/nwjs-$arch.zip" && exit ;;
 esac
 fi
 }
+cloneget() {
+if [ ! -f "/var/down/electron-okmips.tgz ];then
+! type -p git &&apt install git
+git clone https://gitee.com/oklinux/webdevelop /tmp/develop
+for f in /tmp/dvvelop/electron/*.tgz ;do
+cp -rf "$f" /var/down/electron-okmips.tgz
+dome
+for f in /tmp/dvvelop/nwjs/*.tgz ;do
+cp -rf "$f" /var/down/nwjs-okmips.tgz
+dome
+rm  tmp/develop -rf
+fi
+
+}
+jiaya() {
+[ -f "$1.zip" ]&& unzip "$1.zip"
+[ -f "$1.tgz" ]&&tar xzvf "$1.tgz"
+[ -f "$1.tar.gz" ]&&tar xzf "$1.tar.gz"
+}
+
 buildnw() {
 if [ -f package.json ];then
 buildcfg
@@ -712,7 +735,7 @@ build) ;;
 esac
 done
 cd "build/$arch/opt/$name"
-tar xf /var/down/electron-$arch.zip
+unzipp /var/down/electron-$arch.zip
 mv electron $name
 chmod +x $name
 mkdir -p ../../usr/bin
@@ -749,7 +772,8 @@ fi
 
 
 	buildpkg() {
-case $2 in
+for cs in $1 $2 $3 $4 ;do
+case $cs in
 *0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
 x86)arch=x86 debarch=amd64 rpmarch=x86_64 ;;
 arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
