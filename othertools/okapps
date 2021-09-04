@@ -343,7 +343,7 @@ if [ -f "$a" ];  then
 name=$(echo $(dpkg-deb --info $a|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
 dpkg-deb -R "$a" tmp-$$
 for cc in $(find tmp-$$ -name *.desktop) ;do
-icon=$(basename $(cat "$cc"|grep Icon|sed -e 's/Icon=//g'))
+icon=$(basename “$(cat "$cc"|grep Icon|sed -e 's/Icon=//g')”)
 [ ! -z "$icon" ] &&for picon in $(find tmp-$$/ -name "$icon" ) ;do
 case "$picon" in
 *.xpm)cp "$picon" "$ML/$JC/icons/$name.xpn";;
@@ -517,7 +517,8 @@ fi
 }
 zhdebarch() {
 cd "$DQML"
-exec="$ML/.electron/mips.tgz"
+clonegit
+exec="/var/down/electron-okmips.tgz"
 pname=$(echo "$1"|sed -e 's/amd64//g')
 pname=$(echo "$pname"|sed -e 's/.deb/mips64el.deb/g')
 if [ -f "$exec" ]; then
@@ -538,11 +539,6 @@ tar xzf "$exec"
 cd $(ls)
 patha=$(pwd)
 cd "$path"
-echo >"$dira/libminigbm.so"
-for lib in $(ls $patha/lib*);do
-lib=$(basename $lib)
-[ ! -f "$dira/$lib" ]&& rm "$patha/$lib"
-done
 mkdir -p usr/share
 [ -d opt/apps ] && cp $(find opt/apps/ -name "entries")/* usr/share/ -rf
 cat $(find usr/share -name "*.desktop")|grep Exec |while read ename a c d;do
@@ -552,7 +548,10 @@ tee <<bashfile>usr/bin/$ename
 /$dira/$ename \$@
 bashfile
 chmod +x usr/bin/$ename
-mv "$patha/electron" "$patha/$ename"
+if [ -f "$patha/runelectron" ]; then
+mv "$patha/runelectron" "$patha/$ename"
+else
+mv "$patha/electron" "$patha/$ename" ;fi
 break;done
 cp -rf "$dira/resources/app"* "$patha/resources"
 rm "$dira"/* -rf
