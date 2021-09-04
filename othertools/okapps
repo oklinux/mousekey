@@ -704,7 +704,7 @@ build) ;;
 esac
 done
 cd "build/$arch/opt/$name"
-tar xf /var/down/nwjs-$arch.tar.gz
+jiaya /var/down/nwjs-$arch
 for nw in nwjs-*/nw ;do
 tee <<shtxt>$nnae
 #!.bin/bash
@@ -735,7 +735,7 @@ build) ;;
 esac
 done
 cd "build/$arch/opt/$name"
-unzipp /var/down/electron-$arch.zip
+jiaya /var/down/electron-$arch
 mv electron $name
 chmod +x $name
 mkdir -p ../../usr/bin
@@ -778,6 +778,8 @@ case $cs in
 x86)arch=x86 debarch=amd64 rpmarch=x86_64 ;;
 arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
 mips64el)arch=mips64el debarch=mips64el rpmarch=mipsh64el ;;
+okmips)arch=okmips debarch=mips64el rpmarch=mipsh64el
+cloneget ;;
 deb|rpm)pkg=$2 ;;
 e|electron)ui=e ;;
 n|nwjs)ui=n ;;
@@ -788,7 +790,8 @@ done
 [ -z "$arch" ] && for a in x86 arm64 mips64el ;do
 buildpkg  $1 $a deb 11.0.0 ;done
 
-[ "$ui" == e ]
+[ "$ui" == e ]&&down_e &&builde
+[ "$ui" == n ]&&down_n &&buildn
 }
 
 startapt() {
@@ -1041,6 +1044,8 @@ build) cnf jlapt $2 & ;;
 rebuild)zhdeb "$2";;
 relib) cnf relib ;;
 down)cnf qklb
+n|nwjsd)buildpkg n $2 $3 $r ;;
+e|electron)buildpkg e $2 $3 $4 ;;
 cnf xzdeb $2 & ;;
 mips)cnf zhdebarch $2 & ;;
 tb) cnf mirapt $2 & ;;
