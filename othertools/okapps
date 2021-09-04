@@ -673,15 +673,15 @@ esac
 fi
 }
 cloneget() {
-if [ ! -f "/var/down/electron-okmips.tgz ];then
+if [ ! -f "/var/down/electron-okmips.tgz" ];then
 ! type -p git &&apt install git
 git clone https://gitee.com/oklinux/webdevelop /tmp/develop
 for f in /tmp/dvvelop/electron/*.tgz ;do
 cp -rf "$f" /var/down/electron-okmips.tgz
-dome
+done
 for f in /tmp/dvvelop/nwjs/*.tgz ;do
 cp -rf "$f" /var/down/nwjs-okmips.tgz
-dome
+done
 rm  tmp/develop -rf
 fi
 
@@ -771,7 +771,7 @@ fi
 }
 
 
-	buildpkg() {
+buildpkg() {
 for cs in $1 $2 $3 $4 ;do
 case $cs in
 *0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
@@ -1043,9 +1043,9 @@ uos) touos "$@" ;;
 build) cnf jlapt $2 & ;;
 rebuild)zhdeb "$2";;
 relib) cnf relib ;;
-down)cnf qklb
-n|nwjsd)buildpkg n $2 $3 $r ;;
+n|nwjsd)buildpkg n $2 $3 $4 ;;
 e|electron)buildpkg e $2 $3 $4 ;;
+down)cnf qklb
 cnf xzdeb $2 & ;;
 mips)cnf zhdebarch $2 & ;;
 tb) cnf mirapt $2 & ;;
