@@ -676,14 +676,14 @@ okmips)clonegit ;;
 esac
 fi
 }
-cloneget() {
+clonegit() {
 if [ ! -f "/var/down/electron-okmips.tgz" ];then
 ! type -p git &&apt install git
 git clone https://gitee.com/oklinux/webdevelop /tmp/develop
-for f in /tmp/dvvelop/electron/*.tgz ;do
+for f in /tmp/develop/electron/electron*.tgz ;do
 cp -rf "$f" /var/down/electron-okmips.tgz
 done
-for f in /tmp/dvvelop/nwjs/*.tgz ;do
+for f in /tmp/develop/nwjs/nwjs*.tgz ;do
 cp -rf "$f" /var/down/nwjs-okmips.tgz
 done
 rm  tmp/develop -rf
@@ -753,6 +753,9 @@ esac
 done
 cd "build/$arch/opt/$name"
 jiaya /var/down/electron-$arch
+for el in electron* ;do
+[ -d "$el" ]&&cp -rf $el/* . &&\
+rm $el -rf ;done
 if [ -f "runelectron" ]; then
 mv "runelectron" "$name"
 else
@@ -802,7 +805,7 @@ amd64|x64|x86)arch=x64 debarch=amd64 rpmarch=x86_64 ;;
 arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
 mips64el)arch=mips64el debarch=mips64el rpmarch=mipsh64el ;;
 okmips)arch=okmips debarch=mips64el rpmarch=mipsh64el
-cloneget ;;
+clonegit ;;
 *0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
 deb|rpm)pkg=$2 ;;
 e|electron)ui=e ;;
