@@ -574,22 +574,22 @@ exit
 }
 
 pkginfo() {
-info=$(sed -n "/\"$1\"/p" package.json|sed -e "s/.*$1.*:/")
-if [ -z "$ibfo" ];then
+info=$(sed -n "/\"$1\"/p" package.json|sed -e "s/.*$1.*://")
+if [ -z "$info" ];then
 echo "请输入$1的内容："
 read info
 [ -z "$info" ]&& pkginfo "$1"
 sed -i "/\"name\"/a 		\"$1\": \"$info\"," package.json
 fi
-echo $info|tr \",
+echo $info|tr -d \",
 }
 
 buildcfg() {
-name=$(pkgibfo name)
-appver=$(pkgibfo version)
-author=$(pkgibfo author)
-desc=$(pkgibfo description)
-lice=$(pkgibfo license)
+name=$(pkginfo name)
+appver=$(pkginfo version)
+author=$(pkginfo author)
+desc=$(pkginfo description)
+lice=$(pkginfo license)
 }
 
 dtname() {
@@ -616,21 +616,22 @@ case "$ty" in
 esac
 for icon in icons/* icon* ;do
 if [ -f "$icon" ]; then
+echo 没有找到图标文件,如需要请编辑$name.desktop文件
+fi
 tee <<desk>$name.desktop
 [Desktop Entry]
 Name=$mc
 Icon=/opt/$name/$icon
-Comment=
+Comment="$desc"
 GenericName=$mc
 Exec="/usr/bin/$name"
-Icon=TraderMaster
+Categories=GNOME;$type;
 StartupNotify=true
 Terminal=false
 Type=Application
 X-GNOME-Autostart-Delay=10
-Categories=GNOME;$type;
 desk
-break;fi;done;fi
+break;done;fi
 }
 
 down_e() {
@@ -649,6 +650,8 @@ https://mirrors.huaweicloud.com/electron/1.8.8/electron-v1.8.8-linux-mips64el.zi
 ! wget -O "/var/down/electron-$arch.zip" \
 https://github.com/electron/electron/releases/download/v1.8.8/electron-v1.8.8-linux-$arch.zip &&\
 rm "/var/down/electron-$arch.zip" && exit ;;
+okmips)clonegit ;;
+*)exit ;;
 esac
 fi
 }
@@ -668,6 +671,8 @@ https://mirrors.huaweicloud.com/nwjs/v$ver/nwjs-v$ver-linux-$arch.zip &&\
 ! wget -O "/var/down/nwjs-$arch.zip" \
 https://github.com/nwjs/nw.js/releases/download/v$ver/nwjs-v$vr-linux-$arch.zip   &&\
 rm "/var/down/nwjs-$arch.zip" && exit ;;
+okmips)clonegit ;;
+*)exit ;;
 esac
 fi
 }
@@ -686,13 +691,21 @@ fi
 
 }
 jiaya() {
-[ -f "$1.zip" ]&& unzip "$1.zip"
-[ -f "$1.tgz" ]&&tar xzvf "$1.tgz"
-[ -f "$1.tar.gz" ]&&tar xzf "$1.tar.gz"
+if [ -f "$1.zip" ] ;then
+! unzip "$1.zip"  >/dev/null && rm "$1.zip" &&exit
+elif [ -f "$1.tgz" ] ;then
+! tar xzf "$1.tgz" &&rm "$1.tgz" &&exit
+elif [ -f "$1.tar.gz" ] ;then
+! tar xzf "$1.tar.gz" &&rm "$1.tar.gz" &&exit
+else
+exit
+fi
 }
 
 buildnw() {
+cd "$DQML"
 if [ -f package.json ];then
+rm "build/$arch" -rf
 buildcfg
 mkdesk
 mkdir -p "build/$arch/opt/$name"
@@ -717,12 +730,17 @@ mkdir -p ../../usr/share/applications
 cp $name ../../usr/bin
 cp $name.desktop ../../usr/share/applications
 cd ../../../
+else
+echo 当前目录下没有package.json文件,请核对...
+exit 3
 fi
 }
 
 
 builde() {
+cd "$DQML"
 if [ -f package.json ];then
+rm "build/$arch" -rf
 buildcfg
 mkdesk
 mkdir -p "build/$arch/opt/$name/resources/app"
@@ -735,17 +753,24 @@ esac
 done
 cd "build/$arch/opt/$name"
 jiaya /var/down/electron-$arch
-mv electron $name
+if [ -f "runelectron" ]; then
+mv "runelectron" "$name"
+else
+mv "electron" "$name" ;fi
 chmod +x $name
 mkdir -p ../../usr/bin
 mkdir -p ../../usr/share/applications
 ln -sf /opt/$name/$name ../../usr/bin
 cp $name.desktop ../../usr/share/applications
 cd ../../../
+else
+echo 当前目录下没有package.json文件,请核对...
+exit 3
 fi
 }
 
 builddeb() {
+cd "$DQML"
 if [ ! -d /tmp/build-$arch/DEBIAN ];then
 mkdir -p /tmp/build-$arch/DEBIAN
 cp -rf build/$arch/* /tmp/build-$arch/
@@ -773,24 +798,33 @@ fi
 buildpkg() {
 for cs in $1 $2 $3 $4 ;do
 case $cs in
-*0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
-x86)arch=x86 debarch=amd64 rpmarch=x86_64 ;;
+amd64|x64|x86)arch=x64 debarch=amd64 rpmarch=x86_64 ;;
 arm64)arch=arm64 debarch=arm64 rpmarch=aarch64 ;;
 mips64el)arch=mips64el debarch=mips64el rpmarch=mipsh64el ;;
 okmips)arch=okmips debarch=mips64el rpmarch=mipsh64el
 cloneget ;;
+*0.*|*1.*|*2.*|*3.*|*4.*|*5.*|*6.*|*7.*|*8.*|*9.*) ver=$2 ;;
 deb|rpm)pkg=$2 ;;
 e|electron)ui=e ;;
 n|nwjs)ui=n ;;
 esac
 done
 
+if [ "$ui" == e ] ;then
 [ -z "$ver" ] && ver=11.0.0
-[ -z "$arch" ] && for a in x86 arm64 mips64el ;do
-buildpkg  $1 $a deb 11.0.0 ;done
-
-[ "$ui" == e ]&&down_e &&builde
-[ "$ui" == n ]&&down_n &&buildn
+[ -z "$arch" ] && for a in x64 arm64 mips64el ;do
+buildpkg  $1 $a deb ;done
+down_e
+builde
+builddeb
+elif [ "$ui" == n ] ;then
+[ -z "$ver" ] && ver=0.53.0
+[ -z "$arch" ] && for a in x64 okmips ;do
+buildpkg  $1 $a deb ;done
+down_n
+buildn
+builddeb
+fi
 }
 
 startapt() {
