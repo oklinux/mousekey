@@ -470,6 +470,7 @@ dpkg-deb -R "$lib" rebuild-$$
 tarlib=$(basename "$lib")
 cd rebuild-$$
 case "$lib" in
+
 *qtcore4*)
 rm DEBIAN/conffiles DEBIAN/md5sums DEBIAN/symbols -rf
 [ ! -f usr/$tarlib.tar ]&& tar cf usr/$tarlib.tar etc/xdg usr/lib/*-linux-gnu/qt-default
@@ -639,8 +640,9 @@ break;done;fi
 }
 
 down_e() {
-mkdir -p /var/down
 if [ ! -f "/var/down/electron-$arch.zip" ]; then
+daoroot
+mkdir -p /var/down
 case "$arch" in
 x64|arm64|ia32)
 ! wget -O "/var/down/electron-$arch.zip" \
@@ -661,8 +663,9 @@ fi
 }
 
 down_n() {
-mckdir -p /var/down
 if [ ! -f "/var/down/nwjs-$arch.tar.gz" -o  ! -f "/var/down/nwjs-$arch.zip" ]; then
+daoroot
+mkdir -p /var/down
 case "$arch" in
 x64|arm64|ia32)
 ! wget -O "/var/down/nwjs-$arch.tar.gz" \
@@ -682,7 +685,9 @@ fi
 }
 clonegit() {
 if [ ! -f "/var/down/electron-okmips.tgz" ];then
+daoroot
 ! type -p git &&apt install git
+mkdir -p /var/down
 git clone https://gitee.com/oklinux/webdevelop /tmp/develop
 for f in /tmp/develop/electron/electron*.tgz ;do
 cp -rf "$f" /var/down/electron-okmips.tgz
@@ -894,11 +899,11 @@ export PATH=/bin:/sbin:$PATH
 zidong() {
 okapps ftp &
 while [ k == k ];do
-case $(date +%d) in
+case \$(date +%d) in
 *5|*1|*8) okapps down &
 sleep 3600 ;;
 esac
-case $(date +%H) in
+case \$(date +%H) in
 *1|*6)
 sudo -u okapps okapps build & ;;
 esac
