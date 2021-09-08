@@ -564,15 +564,19 @@ exit
 fi
 cd ..
 dpkg-deb -b rebuild-$$ "$pname"
-mkdir -p $ML/$JC/rpm-loogson
 alien -r --scripts "$pname"
-mv *mips64el.rpm $ML/$JC/rpm-loogson/
-scdeb "$pname"
+cnf rkpkg
 rm rebuild-$$ -rf
 fi;fi
 exit
 }
 
+
+rkpkg()  {
+mkdir -p $ML/$JC/rpm-loogson
+mv *mips64el.rpm $ML/$JC/rpm-loogson/
+scdeb "$pname"
+}
 pkginfo() {
 info=$(sed -n "/\"$1\"/p" package.json|sed -e "s/.*$1.*://")
 if [ -z "$info" ];then
@@ -1074,7 +1078,9 @@ DQML=$(pwd)
 case $1 in
 setup)daoroot $1;startinst;;
 deb|*.deb) cnf scdeb "$@" ;;
-icons) cnf tubiao "$@" ;;
+mips)zhdebarch $2 & ;;
+jicons) cnf tubiao "$@" ;;
+mips)zhdebarch $2 & ;;
 uos) touos "$@" ;;
 build) cnf jlapt $2 & ;;
 rebuild)zhdeb "$2";;
@@ -1083,7 +1089,6 @@ n|nwjsd)buildpkg n $2 $3 $4 ;;
 e|electron)buildpkg e $2 $3 $4 ;;
 down)cnf qklb
 cnf xzdeb $2 & ;;
-mips)cnf zhdebarch $2 & ;;
 tb) cnf mirapt $2 & ;;
 auto) cnf zidong & ;;
 ftp) okftp "$@";;
