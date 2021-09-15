@@ -216,16 +216,16 @@ dpkg-scanpackages deb-$2 /dev/null >$3-$2/Packages
 cat $3-$2/Packages|gzip -c9>$3-$2/Packages.gz
 apt-ftparchive release $3-$2 >>$3-$2/Release
 rm $3-$2/InRelease $3-$2/Release.gpg -rf
-mkdir -p ../tmp/deb-$2
+mkdir -p /home/okapps/.tmp/deb-$2
 mkdir -p .look
 mkdir -p info/$2
 for Y in $(ls deb-$2/);do
 name=$(echo $(dpkg-deb --info deb-$2/$Y|grep "Package:"|sed -e 's/.*://g'|tr -d '\r')|sed -e 's/ .*//g')
 dpkg-deb --info "deb-$2/$Y">"info/$2/$name"
 deblook "$Y"
-mv deb-$2/$Y ../tmp/deb-$2/ ;done
+mv deb-$2/$Y /home/okapps/.tmp/deb-$2/ ;done
 sed -n '/Filename/p' $3-$2/Packages|while read a b;do
-[ -f "../tmp/$b" ] && mv -f ../tmp/$b deb-$2/
+[ -f "/home/okapps/.tmp/$b" ] && mv -f /home/okapps/.tmp/$b deb-$2/
 done
 ;;
 esac
@@ -248,11 +248,11 @@ if [ ! -e /usr/bin/dpkg-scanpackages ];then
 apt-get -y install dpkg-dev ;fi
 
 gpg  --export --default-key okapps -a >$JC/$JC-linux.pub
-if [ ! -f .$JC-linux.sub ];then
-gpg --export-secret-keys --default-key okapps -a >.$JC-linux.sub
+if [ ! -f /etc/okapps.d/$JC-linux.sub ];then
+gpg --export-secret-keys --default-key okapps -a >/etc/okapps.d/$JC-linux.sub
 elif [ ! -f $HOME/.okapps-key.sub ];then
-cp .$JC-linux.sub $HOME/.okapps-key.sub
-gpg --import .$JC-linux.sub ;fi
+cp /etc/okapps.d/$JC-linux.sub $HOME/.okapps-key.sub
+gpg --import /etc/okapps.d/$JC-linux.sub ;fi
 
 yuan=""
 scdeb /home/okapps/.ftp/$JC/*
@@ -494,7 +494,7 @@ sed -i  's/dfsg-../dfsg-50/g' DEBIAN/control
 sed -i  '/Original-Maintainer/d' DEBIAN/control
 echo "Original-Maintainer:chenoukan@qomogoo.org">> DEBIAN/control
 cd ..
-mv "$lib" "$ML/tmp"
+mv "$lib" "/home/okapps/.tmp"
 dpkg-deb -b rebuild-$$ "$lib"
 rm rebuild-$$ -rf
 fi
@@ -521,7 +521,7 @@ for dd in opt/apps/*/entries/icons ;do
 done
 done
 cd ..
-mv "$1" "$ML/tmp"
+mv "$1" "/home/okapps/.tmp"
 dpkg-deb -b rebuild-$$ "$1"
 rm rebuild-$$ -rf
 fi
@@ -974,6 +974,7 @@ done
 }
 
 okftp() {
+mkdir -p /home/okapps/.ftp
 if [ -f /etc/okapps.d/.ftp.cnf ];then
 . /etc/okapps.d/.ftp.cnf
 else
