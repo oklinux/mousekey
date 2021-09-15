@@ -47,7 +47,7 @@ chown -R okapps:okapps $ML
 chmod -R 755 $ML
 mkdir -p /home/okapps/.ftp/$JC
 for d in $(find $ML/mirror-$JC/ -name "*.deb") ;do
-[ ! -f $ML/$JC/.look/$(basename $d).look -a -d "$ML/mirror-$JC" -a "$LX" == "app" ] && cp -rf $d /home/okapps/.ftp/$JC/
+[ -z "$(deblook $d)" -a -d "$ML/mirror-$JC" -a "$LX" == "app" ] && cp -rf $d /home/okapps/.ftp/$JC/
 done
 jlapt
 }
@@ -93,12 +93,15 @@ sh "$c" &
 fi;done
 cd "$dq"
 }
+
+
 deblook() {
 if [ ! -f "$ML/$JC/.look/look.list" ]; then
-ls $ML/$jc/.look/ |sed -e 's/\.look//g'>>$ML/$JC/.look/look.list
+ls $ML/$jc/.look/ |sed -e 's/\.look//g'>>"$ML/$JC/.look/look.list"
 rm $ML/$JC/.look/*.look;fi
-l=$(basename "$1")
-lo=$( sed -n ":$l:p" "$ML/$JC/.look/look.list")
+sed -i 's/\./-/g' "$ML/$JC/.look/look.list"
+l=$(basename "$1"|sed -e 's/\./-/g')
+lo=$(sed -n "/^$l/p" "$ML/$JC/.look/look.list")
 [ -z "$lo"  ]&&echo "$l">>"$ML/$JC/.look/look.list"
 [ ! -z "$lo" ] &&echo 1
 }
@@ -1102,6 +1105,7 @@ e|electron)buildpkg e $2 $3 $4 ;;
 down)cnf qklb
 cnf xzdeb $2 & ;;
 tb) cnf mirapt $2 & ;;
+look) cnf deblook $2 & ;;
 auto) cnf zidong & ;;
 ftp) okftp "$@";;
 esac
