@@ -95,7 +95,7 @@ cd "$dq"
 }
 deblook() {
 if [ ! -f "$ML/$JC/.look/look.list" ]; then
-ls $ML/$jc/.look/ |sed -e 's/\.look///g'>>$ML/$JC/.look/look.list
+ls $ML/$jc/.look/ |sed -e 's/\.look//g'>>$ML/$JC/.look/look.list
 rm $ML/$JC/.look/*.look;fi
 l=$(basename "$1")
 lo=$( sed -n ":$l:p" "$ML/$JC/.look/look.list")
