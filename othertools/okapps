@@ -99,7 +99,7 @@ ls $ML/$jc/.look/ |sed -e 's/\.look//g'>>$ML/$JC/.look/look.list
 rm $ML/$JC/.look/*.look;fi
 l=$(basename "$1")
 lo=$( sed -n ":$l:p" "$ML/$JC/.look/look.list")
-[ -z "$lo"  ]&&echo "$lo">>"$ML/$JC/.look/look.list"
+[ -z "$lo"  ]&&echo "$l">>"$ML/$JC/.look/look.list"
 [ ! -z "$lo" ] &&echo 1
 }
 
