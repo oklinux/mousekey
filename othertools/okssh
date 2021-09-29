@@ -1,6 +1,6 @@
 #!/bin/bash
 
-sshpass() {
+pysshpass() {
 tee<<pyfile>/tmp/typ.py
 #!/usr/bin/python3
 import os,sys,time
@@ -22,8 +22,10 @@ sshadd() {
 tee <<sshtxet>~/.okssh/$1
 ssh=$2
 port=$port
+pass=$pass
+ps=$psa
 sshtxet
-ssh-copy-id "$2" -p $port
+[ ! -z "4pass" ] &&sshpass -p $pass ssh-copy-id "$2" -p $port
 }
 
 sshadd_a() {
@@ -32,7 +34,18 @@ if [ ok == ok$ssh ];then
 echo  user@server port
 read ssh port && sshadd $1 $ssh $port
 fi
+sshps $1
 }
+
+sshps() {
+[ -f ~/.okssh/$1 ] && . ~/.okssh/$1
+if [ -z "$pass"  ];then 
+echo  SSH Password
+read pass
+sshadd $1 $ssh $port
+fi
+}
+
 vncadd() {
 [ ! -f ~/.okssh  ] && mkdir -p ~/.okssh
  [ -f ~/.okssh/$1 ] && . ~/.okssh/$1
@@ -47,7 +60,7 @@ port=$port
 sshtxet
 tee <<desk>~/桌面/RD-$1.desktop
 [Desktop Entry]
-Exec=/bin/lrossh $1
+Exec=/bin/okssh $1
 GenericName[zh_CN]=远程 $1
 GenericName=远程 $1
 Name[zh_CN]=远程 $1
@@ -65,7 +78,7 @@ case $1 in
 add) if [ ok4 == "ok$#" ];then
 sshadd $2 $3 $4;fi
 if [ ok3 == "ok$#" ];then
-sshadd $2 $3 ;fi
+sshadd $2 $3 22 ;fi
 if [ ok2 == "ok$#" ];then
 [ -f ~/.okssh/$2 ] && . ~/.okssh/$2 && sshadd $2 $ssh $port ;fi
 exit ;;
@@ -77,11 +90,11 @@ esac
 case $1 in
 www)sshadd_a www ok@www.linuxren.org.cn 22
 [ -z "$port" ] &&port=22
-ssh ok@www.linuxren.org.cn
+sshpass -p $pass ssh ok@www.linuxren.org.cn
 exit ;;
 d*)if [ ok1 == "ok$#" ];then
 sshadd_a $1
-ssh -p $port $ssh 
+sshpass -p $pass ssh -p $port $ssh 
 exit;fi;;
 v*) vncadd $1 $2
 krdc $vnc ;;
@@ -90,8 +103,11 @@ if [ $(id -u) != 0 ];then
 sudo bash "$0" "$@"
 exit;fi
 case "$0" in
-lrossh|/bin*) ;;
-*)cp "$0" /bin/lrossh && chmod +x /bin/lrossh ;;
+okssh|/bin*) ;;
+*)cp "$0" /bin/okssh && chmod +x /bin/okssh 
+for aa in apt yum dnf ;do
+type -p "$aa" >/dev/null&&"$aa" install -y sshpass
+break;done;;
 esac ;;
 esac
 
@@ -108,10 +124,10 @@ scpdir=$ssh:$FILE ;;
 wc)
 case $1 in
 ul)sshadd_a $2
-scp -r -P $port $3 $scpdir
+sshpass -p $pass scp -r -P $port $3 $scpdir
 exit ;;
 dl)sshadd_a $2
-scp -r -P $port $scpdir $4 
+sshpass -p $pass scp -r -P $port $scpdir $4 
 exit ;;
 esac ;;
 esac
