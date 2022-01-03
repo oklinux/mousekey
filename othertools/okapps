@@ -204,14 +204,15 @@ os|apt)
 mv -f $3-$2/Sources.new  $3-$2/Sources && srcs=srcs
 
 dpkg-scanpackages --arch "$2" . /dev/null >$3-$2/Packages.new
-[ ! -z $(cat  $3-$2/Packages.new) ]&&cp -rf  $3-$2/Packages.new  $3-$2/Packages
+[ ! -z "$(cat $3-$2/Packages.new)" ]&&cp -rf  $3-$2/Packages.new  $3-$2/Packages
 cat $3-$2/Packages|gzip -c9>$3-$2/Packages.gz
 cat $3-$2/Sources|gzip -c9>$3-$2/Sources.gz
 apt-ftparchive release $3-$2 >>$3-$2/Release
 rm $3-$2/InRelease $3-$2/Release.gpg -rf
 ;;
 *)
-dpkg-scanpackages deb-$2 /dev/null >$3-$2/Packages
+dpkg-scanpackages deb-$2 /dev/null >$3-$2/Packages.new
+[ ! -z "$(cat $3-$2/Packages.new)" ]&&cp -rf  $3-$2/Packages.new  $3-$2/Packages
 cat $3-$2/Packages|gzip -c9>$3-$2/Packages.gz
 apt-ftparchive release $3-$2 >>$3-$2/Release
 rm $3-$2/InRelease $3-$2/Release.gpg -rf
@@ -224,7 +225,7 @@ dpkg-deb --info "deb-$2/$Y">"info/$2/$name"
 deblook "$Y" >/dev/null
 done
 SFYYD=000
-[ ! -z $(cat $3-$2/Packages.new) ]&& \
+[ ! -z "$(cat $3-$2/Packages.new)" ]&& \
 sed -n '/Filename/p' $3-$2/Packages.new|while read a b;do
 case "$b" in
 *deb-*)
@@ -271,6 +272,7 @@ yapt $JC amd64 apt
 yapt $JC i386 apt
 else
 yapt $JC mips64el os
+yapt $JC loongarch64 os
 yapt $JC amd64 os
 yapt $JC i386 os ;fi
 list=/etc/apt/sources.list;;
@@ -278,6 +280,7 @@ app)
 yapt $JC amd64 app
 yapt $JC i386 app
 yapt $JC arm64 app
+yapt $JC loongarch64 app
 yapt $JC loongson mips
 list=/etc/apt/sources.list.d/$JC.list;;
 esac
@@ -339,6 +342,7 @@ case "$arch" in
 *ia32*|*i386*) cpu=i386;;
 *arm64*|*aarch64*) cpu=arm64;;
 *mips*) cpu=loongson;;
+*loongarch64*) cpu=loongarch64;;
 *)cpu=other ;;
 esac
 if [ ! -z "$cpu" ];then
