@@ -204,8 +204,7 @@ os|apt)
 mv -f $3-$2/Sources.new  $3-$2/Sources && srcs=srcs
 
 dpkg-scanpackages --arch "$2" . /dev/null >$3-$2/Packages.new
-mv -f   $3-$2/Packages.new  $3-$2/Packages
-
+[ ! -z $(cat  $3-$2/Packages.new) ]&&cp -rf  $3-$2/Packages.new  $3-$2/Packages
 cat $3-$2/Packages|gzip -c9>$3-$2/Packages.gz
 cat $3-$2/Sources|gzip -c9>$3-$2/Sources.gz
 apt-ftparchive release $3-$2 >>$3-$2/Release
@@ -225,7 +224,8 @@ dpkg-deb --info "deb-$2/$Y">"info/$2/$name"
 deblook "$Y" >/dev/null
 done
 SFYYD=000
-sed -n '/Filename/p' $3-$2/Packages|while read a b;do
+[ ! -z $(cat $3-$2/Packages.new) ]&& \
+sed -n '/Filename/p' $3-$2/Packages.new|while read a b;do
 case "$b" in
 *deb-*)
 [ "$SFYYD" == "000" ]&& mv deb-$2/* /home/okapps/.tmp/deb-$2
