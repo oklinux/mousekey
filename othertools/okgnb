@@ -22,11 +22,33 @@ GNB_BINARY=Linux_x86_64
 mkpkg() {
 tee <<bintxt>../gnb-link-$1.bin
 #!/bin/bash
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          okkgnb
+# Required-Start:    $remote_fs $syslog
+# Required-Stop:     $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKRun
+# Description:       Auto Start Run Server By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:\$PATH
+
 mkdir -p /tmp/gnb-link$1
 sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link$1/gnb-link.tgz
 cd /tmp/gnb-link$1
 tar xzf ./gnb-link.tgz
 ./bin/Linux_x86_64/gnb -i tun$1 --conf=./conf/$1 --crypto=xor --mtu=1280 &
+
+
+ [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
+case "\$1" in
+start|restart|status|reload|stop) echo OK;;
+*)cp -rf $0 /etc/init.d/okgnb
+chmod 777 /etc/init.d/okgnb
+systemctl enable okgnb >/dev/null ;;
+esac
+
 exit
 bin/data
 bintxt

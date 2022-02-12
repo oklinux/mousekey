@@ -17,9 +17,9 @@ start|restart|status|reload|stop) echo OK;;
 edit)nano /etc/okautorun ;;
 *)cp -rf $0 /etc/init.d/okautorun
 chmod 777 /etc/init.d/okautorun
-case "$5" in
-/bin*|okasutorun)
-cp -rf $0 /bin/okautorun
+case "$0" in
+/bin*|okautorun) ;;
+*)cp -rf $0 /bin/okautorun
 chmod 777 /bin/okautorun ;;
 esac
 echo "$@" >>/etc/okautorun
