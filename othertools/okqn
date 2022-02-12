@@ -1,0 +1,114 @@
+#!/bin/bash -e
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          okkautorun
+# Required-Start:    $remote_fs $syslog
+# Required-Stop:     $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKRun
+# Description:       Auto Start Run Server By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:$PATH
+
+
+export PATH
+
+dir=
+
+if [ -z "$dir" ];then
+for c in ../qnconf/qn-*.conf;do
+if [ -f "$c" ];then
+. "$c"
+sed -e "/^dir=/r $c" "$0" >"$name-qn.sh"
+bash ./"$name-qn.sh";fi
+done
+exit;fi
+
+
+qshell account "$ak" "$sk" "$name"
+
+yz() {
+case "$1" in
+.qnloook.list) ;;
+*)
+sed -i 's/\//-/g' ".qnlook.list"
+l=$(echo "$1"|sed -e 's/\//-/g')
+lo=$(sed -n "/^$l/p" ".qnlook.list")
+[ -z "$lo"  ]&&echo "$l">>".qnlook.list"
+[ ! -z "$lo" ] &&echo 1 ;;
+esac
+}
+
+sc() {
+[ -d  "$dir/lroappps" ] &&cd "$dir"/lroapps &&\
+mkdir -p /tmp/http-$name/lroapps
+[ -d app-amd64 ]&&cp -rf app-* mips-* /tmp/http-$name/lroapps
+mkdir -p /tmp/http-$name
+tee <<html>/tmp/http-$name/index.html
+<html>
+<h1>$title</h1>
+<hr>
+html
+
+qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/"$name"-$date.log
+qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-$date.log
+
+qshell qupload2 --src-dir "$dir" --bucket "$name" --rescan-local >>/tmp/"$name"-$date.log
+sleep 30
+
+qshell listbucket "$name" -o /tmp/$name-files.list
+
+cd "$dir"
+
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
+case "$la" in
+*.iso|*.rpm|*.tgz|*.deb)
+echo "<p><a href='$la' >$la</a></p>">>/tmp/http-$name/index.html;;
+esac
+if [ "$(date +%d%H)" == "3004" ];then
+cd "$dir"/ &&case "$la" in
+lroapps*)
+[ ! -f "$la" ]&&qshell delete "$name" "$la" ;;
+esac;fi
+case "$la" in
+*.iso|*.rpm|*.tgz|*.deb)
+[ -f "$la" ]&&qshell chtype "$name" "$la" 1 ;;
+esac
+done
+}
+qnxz() {
+mkdir -p "$dir"/
+cd "$dir"/
+qshell listbucket "$name" -o /tmp/$name-files.list
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
+[ ! -f "$la" ]&& if [ -z $(yz "$la") ];then
+mkdir -p $(dirname $la)
+wget "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
+fi;done
+}
+runsh()  {
+if [ ! -f /dev/shm/$name-qn.look ];then
+while  [ k == k ];do
+echo >/dev/shm/$name-qn.look
+date=$(date +%H)
+qnxz;sc
+sleep 600
+done;fi
+}
+ [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+case "$0" in
+/etc*|"$name"-autorun);;
+*)
+cp -rf $0 /etc/init.d/"$name"-autorun
+chmod 777 /etc/init.d/"$name"-autorun
+systemctl enable "$name"-autorun >/dev/null
+systemctl start "$name"-autorun ;;
+esac
+runsh &
+case "$1" in
+start|restart|status|reload|stop) echo OK;;
+edit)nano /etc/"$name"-autorun ;;
+esac
+
+
