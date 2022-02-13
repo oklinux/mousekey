@@ -47,7 +47,7 @@ mkdir -p /tmp/gnb-link-$$100$1
 sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$100$1/gnb-link-$$.tgz
 cd /tmp/gnb-link-$$100$1
 tar xzf ./gnb-link-$$.tgz
-./bin/Linux_x86_64/gnb -i vn$$100$1 --conf=./conf-$$/100$1 --crypto=xor --mtu=1280 &
+./bin/Linux_x86_64/gnb -i tun100$1 --conf=./conf-$$/100$1 --crypto=xor --mtu=1280 &
 
 exit
 bin/data
@@ -78,6 +78,8 @@ mkconf  2
 mkconf  3
 mkconf  4
 mkconf  5
+mkconf  6
+mkconf  7
 
 for c in ${GNB_DIR}/conf-$$/* ;do
 cp *.public $c/ed25519/
@@ -85,7 +87,6 @@ echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
 i|0|14.18.242.35|9001
 i|0|103.36.228.59|9001
-f|1001|103.36.228.59|9001
 addr
 done
 
@@ -95,5 +96,9 @@ mkpkg 2
 mkpkg 3
 mkpkg 4
 mkpkg 5
+mkpkg 6
+mkpkg 7
+
+
 
 rm conf-$$ gnb-link-$$ 100*.p* -rf
