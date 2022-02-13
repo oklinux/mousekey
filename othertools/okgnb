@@ -20,7 +20,7 @@ GNB_BINARY=Linux_x86_64
 
 
 mkpkg() {
-tee <<bintxt>../gnb-link-$1.bin
+tee <<bintxt>../gnb-link-$$-$1.bin
 #!/bin/bash
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -43,32 +43,32 @@ chmod 777 /etc/init.d/okgnb
 systemctl enable okgnb >/dev/null ;;
 esac
 
-mkdir -p /tmp/gnb-link$1
-sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link$1/gnb-link.tgz
-cd /tmp/gnb-link$1
-tar xzf ./gnb-link.tgz
-./bin/Linux_x86_64/gnb -i tun$1 --conf=./conf/$1 --crypto=xor --mtu=1280 &
+mkdir -p /tmp/gnb-link-$$$1
+sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$$1/gnb-link-$$.tgz
+cd /tmp/gnb-link-$$$1
+tar xzf ./gnb-link-$$.tgz
+./bin/Linux_x86_64/gnb -i vn$$$1 --conf=./conf-$$/$1 --crypto=xor --mtu=1280 &
 
 exit
 bin/data
 bintxt
-tar czf gnb-link.tgz conf/$1 bin/$GNB_BINARY
-cat gnb-link.tgz>>../gnb-link-$1.bin
+tar czf gnb-link-$$.tgz conf/$1 bin/$GNB_BINARY
+cat gnb-link-$$.tgz>>../gnb-link-$$-$1.bin
 }
 
 
 mkconf() {
-mkdir -p ${GNB_DIR}/conf/$1/ed25519/
-mkdir -p ${GNB_DIR}/conf/$1/security/
-cp -r ${GNB_DIR}/conf_tpl/* ${GNB_DIR}/conf
+mkdir -p ${GNB_DIR}/conf-$$/$1/ed25519/
+mkdir -p ${GNB_DIR}/conf-$$/$1/security/
+cp -r ${GNB_DIR}/conf_tpl/* ${GNB_DIR}/conf-$$
 ${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p $1.private -k $1.public
-cp $1.public $1.private ${GNB_DIR}/conf/$1/security/
+cp $1.public $1.private ${GNB_DIR}/conf-$$/$1/security/
 }
 mkconf  1001
 mkconf  1002
 mkconf  1003
 
-for c in ${GNB_DIR}/conf/*/ed25519/ ;do
+for c in ${GNB_DIR}/conf-$$/*/ed25519/ ;do
 cp *.public $c ;done
 
 
