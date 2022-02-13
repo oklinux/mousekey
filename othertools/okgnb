@@ -20,7 +20,7 @@ GNB_BINARY=Linux_x86_64
 
 
 mkpkg() {
-tee <<bintxt>../gnb-link-$$-$1.bin
+tee <<bintxt>../gnb-link-$$-100$1.bin
 #!/bin/bash
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -43,35 +43,55 @@ chmod 777 /etc/init.d/okgnb
 systemctl enable okgnb >/dev/null ;;
 esac
 
-mkdir -p /tmp/gnb-link-$$$1
-sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$$1/gnb-link-$$.tgz
-cd /tmp/gnb-link-$$$1
+mkdir -p /tmp/gnb-link-$$100$1
+sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$100$1/gnb-link-$$.tgz
+cd /tmp/gnb-link-$$100$1
 tar xzf ./gnb-link-$$.tgz
-./bin/Linux_x86_64/gnb -i vn$$$1 --conf=./conf-$$/$1 --crypto=xor --mtu=1280 &
+./bin/Linux_x86_64/gnb -i vn$$100$1 --conf=./conf-$$/100$1 --crypto=xor --mtu=1280 &
 
 exit
 bin/data
 bintxt
-tar czf gnb-link-$$.tgz conf/$1 bin/$GNB_BINARY
-cat gnb-link-$$.tgz>>../gnb-link-$$-$1.bin
+tar czf gnb-link-$$.tgz conf-$$/100$1 bin/$GNB_BINARY
+cat gnb-link-$$.tgz>>../gnb-link-$$-100$1.bin
 }
 
 
 mkconf() {
-mkdir -p ${GNB_DIR}/conf-$$/$1/ed25519/
-mkdir -p ${GNB_DIR}/conf-$$/$1/security/
-cp -r ${GNB_DIR}/conf_tpl/* ${GNB_DIR}/conf-$$
-${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p $1.private -k $1.public
-cp $1.public $1.private ${GNB_DIR}/conf-$$/$1/security/
+mkdir -p ${GNB_DIR}/conf-$$/100$1/ed25519/
+mkdir -p ${GNB_DIR}/conf-$$/100$1/security/
+cp -r ${GNB_DIR}/conf_tpl/1001/script ${GNB_DIR}/conf-$$/100$1/
+${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p 100$1.private -k 100$1.public
+cp 100$1.public 100$1.private ${GNB_DIR}/conf-$$/100$1/security/
+tee <<conf>$GNB_DIR/conf-$$/100$1/node.conf
+nodeid 100$1
+lisen  900$1
+conf
+route="$route
+1001|10.1.0.$1|255.255.255.0"
+
+
+
 }
-mkconf  1001
-mkconf  1002
-mkconf  1003
+mkconf  1
+mkconf  2
+mkconf  3
+mkconf  4
+mkconf  5
 
-for c in ${GNB_DIR}/conf-$$/*/ed25519/ ;do
-cp *.public $c ;done
+for c in ${GNB_DIR}/conf-$$/* ;do
+cp *.public $c/ed25519/
+echo "$route">$c/route.conf
+tee <<addr>$c/address.conf
+i|0|14.18.242.35|9001
+i|0|58.218.203.5|9001
+i|0|103.36.228.59|9001
+addr
+done
 
 
-mkpkg 1001
-mkpkg 1002
-mkpkg 1003
+mkpkg 1
+mkpkg 2
+mkpkg 3
+mkpkg 4
+mkpkg 5
