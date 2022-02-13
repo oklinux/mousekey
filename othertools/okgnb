@@ -68,7 +68,7 @@ nodeid 100$1
 lisen  900$1
 conf
 route="$route
-1001|10.1.0.$1|255.255.255.0"
+100$1|10.1.0.$1|255.255.255.0"
 
 
 
@@ -84,8 +84,8 @@ cp *.public $c/ed25519/
 echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
 i|0|14.18.242.35|9001
-i|0|58.218.203.5|9001
 i|0|103.36.228.59|9001
+f|1001|103.36.228.59|9001
 addr
 done
 
@@ -95,3 +95,5 @@ mkpkg 2
 mkpkg 3
 mkpkg 4
 mkpkg 5
+
+rm conf-$$ gnb-link-$$ 100*.p* -rf
