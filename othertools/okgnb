@@ -1,5 +1,14 @@
 #!/bin/sh
 
+! type git  2>/dev/null &&echo no git &&exit
+
+cd
+
+[ ! -d gnb_build ]&& ! git clone https://github.com/gnbdev/gnb_build &&exit
+
+cd gnb_build
+
+
 GNB_DIR=$(dirname $0)
 
 #GNB_BINARY=FreeBSD_amd64
@@ -47,7 +56,7 @@ mkdir -p /tmp/gnb-link-$$100$1
 sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$100$1/gnb-link-$$.tgz
 cd /tmp/gnb-link-$$100$1
 tar xzf ./gnb-link-$$.tgz
-./bin/Linux_x86_64/gnb -i tun100$1 --conf=./conf-$$/100$1 --crypto=xor --mtu=1280 &
+./bin/Linux_x86_64/gnb -i tun100$1 --conf=./conf-$$/100$1 --crypto=xor --mtu=1280 -e "--npup" -P -d &
 
 exit
 bin/data
@@ -60,7 +69,7 @@ cat gnb-link-$$.tgz>>../gnb-link-$$-100$1.bin
 mkconf() {
 mkdir -p ${GNB_DIR}/conf-$$/100$1/ed25519/
 mkdir -p ${GNB_DIR}/conf-$$/100$1/security/
-cp -r ${GNB_DIR}/conf_tpl/1001/script ${GNB_DIR}/conf-$$/100$1/
+#cp -r ${GNB_DIR}/conf_tpl/1001/script ${GNB_DIR}/conf-$$/100$1/
 ${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p 100$1.private -k 100$1.public
 cp 100$1.public 100$1.private ${GNB_DIR}/conf-$$/100$1/security/
 tee <<conf>$GNB_DIR/conf-$$/100$1/node.conf
