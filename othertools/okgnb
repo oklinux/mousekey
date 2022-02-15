@@ -29,7 +29,7 @@ GNB_BINARY=Linux_x86_64
 
 
 mkpkg() {
-tee <<bintxt>../gnb-link-$$-100$1.bin
+tee <<bintxt>../gnb-link-100$1.bin
 #!/bin/bash
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -45,28 +45,48 @@ export PATH=/bin:/sbin:\$PATH
 
 
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
-case "\$1" in
-start|restart|status|reload|stop) echo OK;;
-*)cp -rf \$0 /etc/init.d/okgnb
-chmod 777 /etc/init.d/okgnb
-systemctl enable okgnb >/dev/null ;;
-esac
-
+gnbrun() {
 mkdir -p /tmp/gnb-link-$$100$1
 sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$100$1/gnb-link-$$.tgz
 cd /tmp/gnb-link-$$100$1
 tar xzf ./gnb-link-$$.tgz
 pkill gnb-bin
-cp ./bin/Linux_x86_64/gnb ./bin/Linux_x86_64/gnb-bin
+[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb ./bin/Linux_x86_64/gnb-bin
 ./bin/Linux_x86_64/gnb-bin -P -l 19988 -d &
-./bin/Linux_x86_64/gnb-bin -i tun100$1 --conf=./conf-$$/100$1 --crypto=xor --mtu=1280 -e "--upnp" --multi-socket=on -d &
+./bin/Linux_x86_64/gnb-bin -n 100$1 -a 'i/0/103.36.228.59/19988' --multi-socket=on -p $pc -d &
+}
+
+case "\$1" in
+start)gnbrun & ;;
+restart|status|reload) ;;
+stop) pkill gnb-bin; echo OK;;
+*)cp -rf \$0 /etc/init.d/okgnb
+chmod 777 /etc/init.d/okgnb
+systemctl enable okgnb >/dev/null 
+gnbrun ;;
+esac
 
 exit
 bin/data
 bintxt
-tar czf gnb-link-$$.tgz conf-$$/100$1 bin/$GNB_BINARY
-cat gnb-link-$$.tgz>>../gnb-link-$$-100$1.bin
+tar czf gnb-link-$$.tgz bin/$GNB_BINARY
+cat gnb-link-$$.tgz>>../gnb-link-100$1.bin
 }
+
+pc=$(expr "$$" + 35810101)
+[ -n "$1" ]&&shu="$1"
+[ ! -n "$1" ]&&shu=7
+bshu=$shu
+
+while [ "$bshu" != 0 ];do
+mkpkg  "$bshu"
+bshu=$(expr "$bshu" - 1)
+done
+
+rm conf-$$ gnb-link-$$ 100*.p* -rf
+
+exit
+
 
 
 mkconf() {
@@ -83,9 +103,6 @@ route="100$1|10.1.0.$1|255.255.255.0
 $route"
 }
 
-[ -n "$1" ]&&shu="$1"
-[ ! -n "$1" ]&&shu=7
-bshu=$shu
 while [ "$shu" != 0 ];do
 mkconf  "$shu"
 shu=$(expr "$shu" - 1)
@@ -101,9 +118,3 @@ addr
 done
 
 
-while [ "$bshu" != 0 ];do
-mkpkg  "$bshu"
-bshu=$(expr "$bshu" - 1)
-done
-
-rm conf-$$ gnb-link-$$ 100*.p* -rf
