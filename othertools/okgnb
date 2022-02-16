@@ -53,7 +53,8 @@ tar xzf ./gnb-link-$$.tgz
 pkill gnb-bin
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb ./bin/Linux_x86_64/gnb-bin
 ./bin/Linux_x86_64/gnb-bin -P -l 19988 -d &
-./bin/Linux_x86_64/gnb-bin -n 100$1 -a 'i/0/103.36.228.59/19988' --multi-socket=on -p $pc -d &
+sleep 3
+./bin/Linux_x86_64/gnb-bin -n 100$1 -t tun0 -I '101.36.228.59/19988' --multi-socket=on -p $pc -d &
 }
 
 case "\$1" in
