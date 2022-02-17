@@ -28,6 +28,25 @@ exit;fi
 
 qshell account "$ak" "$sk" "$name"
 
+ym() {
+du|while read d1 d2 ;do
+ee <<html>$d2/index.html
+<html>
+<title>$title>/title>
+<h1>$title</h1>
+<hr>
+<p><a href="../">..</a></p>
+html
+ls "$d2" -lh|while read f1 f2 f3 f4 f5 f6 f7 f8;do
+if [ ! -z "$f8" ];then
+h="$(ls $d2 -lh|sed -n "/$f6.$f7.$f8/p")"
+echo "<p><a href='$f8' >$h</a></p>">>$d2/index.html
+fi;done
+echo "'<HR>">>$d2/index.html
+done
+}
+
+
 yz() {
 case "$1" in
 .qnloook.list) ;;
@@ -45,11 +64,7 @@ sc() {
 mkdir -p /tmp/http-$name/lroapps
 [ -d app-amd64 ]&&cp -rf app-* mips-* /tmp/http-$name/lroapps
 mkdir -p /tmp/http-$name
-tee <<html>/tmp/http-$name/index.html
-<html>
-<h1>$title</h1>
-<hr>
-html
+ym
 
 qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/"$name"-$date.log
 qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-$date.log
@@ -61,11 +76,6 @@ qshell listbucket "$name" -o /tmp/$name-files.list
 
 cd "$dir"
 
-cat /tmp/$name-files.list|while read la lb lc ld le ;do
-case "$la" in
-*.iso|*.rpm|*.tgz|*.deb)
-echo "<p><a href='$la' >$la</a></p>">>/tmp/http-$name/index.html;;
-esac
 if [ "$(date +%d%H)" == "3004" ];then
 cd "$dir"/ &&case "$la" in
 lroapps*)
