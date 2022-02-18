@@ -76,6 +76,7 @@ qshell listbucket "$name" -o /tmp/$name-files.list
 
 cd "$dir"
 
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
 if [ "$(date +%d%H)" == "3004" ];then
 cd "$dir"/ &&case "$la" in
 lroapps*)
