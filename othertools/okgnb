@@ -54,7 +54,7 @@ pkill $1-gnb-bin
 if [ ! -f $1-gnb-bin ] ;then
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb $1-gnb-bin
 [ -f /bin/gnb ]&&cp /bin/gnb $1-gnb-bin
-[ -f /usr/bin/gnb ]&&cp usr/bin/gnb $1-gnb-bin
+[ -f /usr/bin/gnb ]&&cp /usr/bin/gnb $1-gnb-bin
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb $1-gnb-bin
 sed -i '1,/bin\/data/p'  /etc/init.d/ok$1-gnb >run.sh
 tar czf gnb-link-$$.tgz $1-gnb-bin $nodeid
