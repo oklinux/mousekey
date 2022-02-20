@@ -96,7 +96,7 @@ ${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p $nodeid.private -k $nodeid.public
 cp $nodeid.public $nodeid.private ${GNB_DIR}/$nodeid/security/
 tee <<conf>$GNB_DIR/$nodeid/node.conf
 nodeid $nodeid
-lisen  $port
+listen  $port
 conf
 route="$nodeid|10.1.0.$1|255.255.255.0
 $route"
