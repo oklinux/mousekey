@@ -29,7 +29,7 @@ GNB_BINARY=Linux_x86_64
 
 
 mkpkg() {
-tee <<bintxt>../gnb-link-100$1.bin
+tee <<bintxt>../link-100$1.bin
 #!/bin/bash
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -46,22 +46,24 @@ export PATH=/bin:/sbin:\$PATH
 
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
 gnbrun() {
-mkdir -p /tmp/gnb-link-$$
-sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$/gnb-link-$$.tgz
-cd /tmp/gnb-link-$$
-tar xzf ./gnb-link-$$.tgz
+mkdir -p /tmp/link-$$
+sed -e '1,/bin\/data/d' "\$0" >/tmp/link-$$/link-$$.tgz
+cd /tmp/link-$$
+tar xzf ./link-$$.tgz
 pkill gnb-bin
 if [ ! -f gnb-bin ] ;then
-[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb gnb-bin
-[ -f /bin/gnb ]&&cp /bin/gnb gnb-bin
-[ -f /usr/bin/gnb ]&&cp /usr/bin/gnb gnb-bin
-[ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb gnb-bin
+[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
+[ -f /bin/gnb ]&&cp /bin/gnbb* .
+[ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
+[ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
+mv gnb gnb-bin
 sed -i '1,/bin\/data/p'  /etc/init.d/okgnb >run.sh
-tar czf gnb-link-$$.tgz gnb-bin $nodeid
-cat run.sh gnb-link-$$.tgz >/etc/init.d/okgnb;fi
+tar czf link-$$.tgz gnb* $nodeid
+cat run.sh link-$$.tgz >/etc/init.d/okgnb;fi
 ./gnb-bin -P -l 19988 -d &
 sleep 3
-./gnb-bin  -t tun$1  -c $nodeid/ -e "--upnp" -d &
+./gnb-bin -c $nodeid -e '--upnp' &
+#./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p $pc -d &
 }
 
 case "\$1" in
@@ -77,8 +79,8 @@ esac
 exit
 bin/data
 bintxt
-tar czf gnb-link-$$.tgz bin/$GNB_BINARY $nodeid
-cat gnb-link-$$.tgz>>../gnb-link-100$1.bin
+tar czf link-$$.tgz bin/$GNB_BINARY $nodeid
+cat link-$$.tgz>>../link-100$1.bin
 }
 
 pc=$(expr "$$" + 35810101)
@@ -121,12 +123,13 @@ done
 
 
 while [ "$bshu" != 0 ];do
+port=$(expr "$bshu" + 9000)
 nodeid=$(expr "$bshu" + 1000)
 mkpkg  "$bshu"
 bshu=$(expr "$bshu" - 1)
 done
 
-rm 1* gnb-link-$$ 1*.p* -rf
+rm 1* link-$$ 1*.p* -rf
 
 exit
 
