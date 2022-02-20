@@ -28,12 +28,13 @@ exit;fi
 
 qshell account "$ak" "$sk" "$name"
 
-ym() {
+mlym() {
+cd "$dir"
 du|while read d1 d2 ;do
 ee <<html>$d2/index.html
 <html>
 <title>$title>/title>
-<h1>$title</h1>
+`<h1>$title</h1>
 <hr>
 <p><a href="../">..</a></p>
 html
@@ -64,7 +65,7 @@ sc() {
 mkdir -p /tmp/http-$name/lroapps
 [ -d app-amd64 ]&&cp -rf app-* mips-* /tmp/http-$name/lroapps
 mkdir -p /tmp/http-$name
-ym
+mlym
 
 qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/"$name"-$date.log
 qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-$date.log

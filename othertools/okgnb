@@ -46,23 +46,30 @@ export PATH=/bin:/sbin:\$PATH
 
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
 gnbrun() {
-mkdir -p /tmp/gnb-link-$$100$1
-sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$100$1/gnb-link-$$.tgz
-cd /tmp/gnb-link-$$100$1
+mkdir -p /tmp/gnb-link-$$
+sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$/gnb-link-$$.tgz
+cd /tmp/gnb-link-$$
 tar xzf ./gnb-link-$$.tgz
-pkill gnb-bin
-[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb ./bin/Linux_x86_64/gnb-bin
-./bin/Linux_x86_64/gnb-bin -P -l 19988 -d &
+pkill $1-gnb-bin
+if [ ! -f $1-gnb-bin ] ;then
+[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb $1-gnb-bin
+[ -f /bin/gnb ]&&cp /bin/gnb $1-gnb-bin
+[ -f /usr/bin/gnb ]&&cp usr/bin/gnb $1-gnb-bin
+[ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb $1-gnb-bin
+sed -i '1,/bin\/data/p'  /etc/init.d/ok$1-gnb >run.sh
+tar czf gnb-link-$$.tgz $1-gnb-bin $nodeid
+cat run.sh gnb-link-$$.tgz >/etc/init.d/ok$1-gnb;fi
+./$1-gnb-bin -P -l 19988 -d &
 sleep 3
-./bin/Linux_x86_64/gnb-bin -n 100$1 -t tun0 -I '101.36.228.59/19988' --multi-socket=on -p $pc -d &
+./$1-gnb-bin -n $nodeid -t tun$1  -c $nodeid/ -e "--upnp" -d &
 }
 
 case "\$1" in
 start)gnbrun & ;;
 restart|status|reload) ;;
-stop) pkill gnb-bin; echo OK;;
-*)cp -rf \$0 /etc/init.d/okgnb
-chmod 777 /etc/init.d/okgnb
+stop) pkill $1-gnb-bin; echo OK;;
+*)cp -rf \$0 /etc/init.d/ok$1-gnb
+chmod 777 /etc/init.d/ok$1-gnb
 systemctl enable okgnb >/dev/null 
 gnbrun ;;
 esac
@@ -70,7 +77,7 @@ esac
 exit
 bin/data
 bintxt
-tar czf gnb-link-$$.tgz bin/$GNB_BINARY
+tar czf gnb-link-$$.tgz bin/$GNB_BINARY $nodeid
 cat gnb-link-$$.tgz>>../gnb-link-100$1.bin
 }
 
@@ -79,43 +86,47 @@ pc=$(expr "$$" + 35810101)
 [ ! -n "$1" ]&&shu=7
 bshu=$shu
 
-while [ "$bshu" != 0 ];do
-mkpkg  "$bshu"
-bshu=$(expr "$bshu" - 1)
-done
-
-rm conf-$$ gnb-link-$$ 100*.p* -rf
-
-exit
-
 
 
 mkconf() {
-mkdir -p ${GNB_DIR}/conf-$$/100$1/ed25519/
-mkdir -p ${GNB_DIR}/conf-$$/100$1/security/
-#cp -r ${GNB_DIR}/conf_tpl/1001/script ${GNB_DIR}/conf-$$/100$1/
-${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p 100$1.private -k 100$1.public
-cp 100$1.public 100$1.private ${GNB_DIR}/conf-$$/100$1/security/
-tee <<conf>$GNB_DIR/conf-$$/100$1/node.conf
-nodeid 100$1
-lisen  900$1
+mkdir -p ${GNB_DIR}/$nodeid/ed25519/
+mkdir -p ${GNB_DIR}/$nodeid/security/
+#cp -r ${GNB_DIR}/conf_tpl/1001/script ${GNB_DIR}/$nodeid/
+${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p $nodeid.private -k $nodeid.public
+cp $nodeid.public $nodeid.private ${GNB_DIR}/$nodeid/security/
+tee <<conf>$GNB_DIR/$nodeid/node.conf
+nodeid $nodeid
+lisen  $port
 conf
-route="100$1|10.1.0.$1|255.255.255.0
+route="$nodeid|10.1.0.$1|255.255.255.0
 $route"
 }
 
 while [ "$shu" != 0 ];do
+nodeid=$(expr "$shu" + 1000)
+port=$(expr "$shu" + 9000)
 mkconf  "$shu"
 shu=$(expr "$shu" - 1)
 done
 
 
-for c in ${GNB_DIR}/conf-$$/* ;do
+for c in ${GNB_DIR}/1*/ ;do
 cp *.public $c/ed25519/
 echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
-i|0|103.36.228.59|19988
+i|0|101.36.228.59|19988
+i|0|39.108.10.191|9001
 addr
 done
 
+
+while [ "$bshu" != 0 ];do
+nodeid=$(expr "$bshu" + 1000)
+mkpkg  "$bshu"
+bshu=$(expr "$bshu" - 1)
+done
+
+rm 1* gnb-link-$$ 1*.p* -rf
+
+exit
 
