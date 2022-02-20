@@ -50,26 +50,26 @@ mkdir -p /tmp/gnb-link-$$
 sed -e '1,/bin\/data/d' "\$0" >/tmp/gnb-link-$$/gnb-link-$$.tgz
 cd /tmp/gnb-link-$$
 tar xzf ./gnb-link-$$.tgz
-pkill $1-gnb-bin
-if [ ! -f $1-gnb-bin ] ;then
-[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb $1-gnb-bin
-[ -f /bin/gnb ]&&cp /bin/gnb $1-gnb-bin
-[ -f /usr/bin/gnb ]&&cp /usr/bin/gnb $1-gnb-bin
-[ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb $1-gnb-bin
-sed -i '1,/bin\/data/p'  /etc/init.d/ok$1-gnb >run.sh
-tar czf gnb-link-$$.tgz $1-gnb-bin $nodeid
-cat run.sh gnb-link-$$.tgz >/etc/init.d/ok$1-gnb;fi
-./$1-gnb-bin -P -l 19988 -d &
+pkill gnb-bin
+if [ ! -f gnb-bin ] ;then
+[ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb gnb-bin
+[ -f /bin/gnb ]&&cp /bin/gnb gnb-bin
+[ -f /usr/bin/gnb ]&&cp /usr/bin/gnb gnb-bin
+[ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb gnb-bin
+sed -i '1,/bin\/data/p'  /etc/init.d/okgnb >run.sh
+tar czf gnb-link-$$.tgz gnb-bin $nodeid
+cat run.sh gnb-link-$$.tgz >/etc/init.d/okgnb;fi
+./gnb-bin -P -l 19988 -d &
 sleep 3
-./$1-gnb-bin -n $nodeid -t tun$1  -c $nodeid/ -e "--upnp" -d &
+./gnb-bin  -t tun$1  -c $nodeid/ -e "--upnp" -d &
 }
 
 case "\$1" in
 start)gnbrun & ;;
 restart|status|reload) ;;
-stop) pkill $1-gnb-bin; echo OK;;
-*)cp -rf \$0 /etc/init.d/ok$1-gnb
-chmod 777 /etc/init.d/ok$1-gnb
+stop) pkill gnb-bin; echo OK;;
+*)cp -rf \$0 /etc/init.d/okgnb
+chmod 777 /etc/init.d/okgnb
 systemctl enable okgnb >/dev/null 
 gnbrun ;;
 esac
