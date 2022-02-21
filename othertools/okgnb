@@ -69,7 +69,6 @@ sleep 3
 
 case "\$0" in
 */run.sh)if [ -f gnb-bin ]; then
-sed -i '1,/bin\/data/p'  /etc/init.d/okgnb >run.sh
 tar czf link-$$.tgz gnb* $nodeid
 cat run.sh link-$$.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
