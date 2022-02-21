@@ -1,4 +1,5 @@
 #!/bin/bash -e
+
 #!/bin/bash
 ### BEGIN INIT INFO
 # Provides:          okkautorun
@@ -17,7 +18,7 @@ export PATH
 dir=
 
 if [ -z "$dir" ];then
-for c in ../qnconf/qn-*.conf;do
+for c in ../qnconf/qn-*.conf qn-*.conf ;do
 if [ -f "$c" ];then
 . "$c"
 sed -e "/^dir=/r $c" "$0" >"$name-qn.sh"
@@ -38,10 +39,10 @@ ee <<html>$d2/index.html
 <hr>
 <p><a href="../">..</a></p>
 html
-ls "$d2" -lh|while read f1 f2 f3 f4 f5 f6 f7 f8;do
-if [ ! -z "$f8" ];then
-h="$(ls $d2 -lh|sed -n "/$f6.$f7.$f8/p")"
-echo "<p><a href='$f8' >$h</a></p>">>$d2/index.html
+ls "$d2" -lh|while read f1 f2 f3 f4 f5 f6 f7 f8 f9;do
+if [ ! -z "$f9" ];then
+h="$(ls $d2 -lh|sed -n "/$7.*$8.$f9$/p")"
+echo "<p><a href='$f9' >$h</a></p>">>$d2/index.html
 fi;done
 echo "'<HR>">>$d2/index.html
 done
@@ -109,6 +110,13 @@ sleep 600
 done;fi
 }
  [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+
+case "$1" in
+start)runsh & ;;
+restart|status|reload|stop) echo OK;;
+ym)mlym;exit;;
+esac
+
 case "$0" in
 /etc*|"$name"-autorun);;
 *)
@@ -117,10 +125,4 @@ chmod 777 /etc/init.d/"$name"-autorun
 systemctl enable "$name"-autorun >/dev/null
 systemctl start "$name"-autorun ;;
 esac
-runsh &
-case "$1" in
-start|restart|status|reload|stop) echo OK;;
-edit)nano /etc/"$name"-autorun ;;
-esac
-
 
