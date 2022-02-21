@@ -53,7 +53,7 @@ tar xzf ./link-$$.tgz
 pkill gnb-bin
 if [ ! -f gnb-bin ] ;then
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
-[ -f /bin/gnb ]&&cp /bin/gnbb* .
+[ -f /bin/gnb ]&&cp /bin/gnb* .
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
 mv gnb gnb-bin
@@ -66,13 +66,25 @@ sleep 3
 #./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p $pc -d &
 }
 
+
+case "\$0" in
+*/run.sh)if [ -f gnb-bin ]; then
+sed -i '1,/bin\/data/p'  /etc/init.d/okgnb >run.sh
+tar czf link-$$.tgz gnb* $nodeid
+cat run.sh link-$$.tgz >/etc/init.d/okgnb
+gnbrun $;exit;fi;;
+esac
+
 case "\$1" in
 start)gnbrun & ;;
 restart|status|reload) ;;
 stop) pkill gnb-bin; echo OK;;
+remove)pkill gnb-bin
+systemctl disable okgnb >/dev/null
+mv /etc/init.d/okgnb /etc/ ;;
 *)cp -rf \$0 /etc/init.d/okgnb
 chmod 777 /etc/init.d/okgnb
-systemctl enable okgnb >/dev/null 
+systemctl enable okgnb >/dev/null
 gnbrun ;;
 esac
 
