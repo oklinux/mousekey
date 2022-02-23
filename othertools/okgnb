@@ -62,7 +62,7 @@ tar czf link-$$.tgz gnb* $nodeid run.sh
 cat run.sh link-$$.tgz >/etc/init.d/okgnb;fi
 ./gnb-bin -P -l 19988 -d &
 sleep 3
-./gnb-bin -c $nodeid -e '--upnp' &
+./gnb-bin -c $nodeid -e '--upnp' --multi-socket=on &
 #./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p $pc -d &
 }
 
