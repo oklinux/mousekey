@@ -1,8 +1,6 @@
 #!/bin/bash -e
-
-#!/bin/bash
 ### BEGIN INIT INFO
-# Provides:          okkautorun
+# Provides:          okautorun
 # Required-Start:    $remote_fs $syslog
 # Required-Stop:     $remote_fs $syslog
 # Default-Start:     2 3 4 5
@@ -22,23 +20,24 @@ for c in ../qnconf/qn-*.conf qn-*.conf ;do
 if [ -f "$c" ];then
 . "$c"
 sed -e "/^dir=/r $c" "$0" >"$name-qn.sh"
+sed -i "s/OKRun/$name-AutoStart/" "$name-qn.sh"
+sed -i "s/okauto/$name/" "$name-qn.sh"
 bash ./"$name-qn.sh";fi
 done
 exit;fi
 
 
-qshell account "$ak" "$sk" "$name"
 
 mlym() {
 cd "$dir"
 du|while read d1 d2 ;do
-ee <<html>$d2/index.html
+cat <<homehtml>$d2/index.html
 <html>
-<title>$title>/title>
-`<h1>$title</h1>
+<title>$title </title>
+`<h1>$title </h1>
 <hr>
 <p><a href="../">..</a></p>
-html
+homehtml
 ls "$d2" -lh|while read f1 f2 f3 f4 f5 f6 f7 f8 f9;do
 if [ ! -z "$f9" ];then
 h="$(ls $d2 -lh|sed -n "/$7.*$8.$f9$/p")"
@@ -68,10 +67,10 @@ mkdir -p /tmp/http-$name/lroapps
 mkdir -p /tmp/http-$name
 mlym
 
-qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/"$name"-$date.log
-qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-$date.log
+qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/"$name"-qiniu.log
+qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-qiniu.log
 
-qshell qupload2 --src-dir "$dir" --bucket "$name" --rescan-local >>/tmp/"$name"-$date.log
+qshell qupload2 --src-dir "$dir" --bucket "$name" --rescan-local >>/tmp/"$name"-qiniu.log
 sleep 30
 
 qshell listbucket "$name" -o /tmp/$name-files.list
@@ -100,29 +99,29 @@ mkdir -p $(dirname $la)
 wget "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
 fi;done
 }
+
 runsh()  {
+qshell account "$ak" "$sk" "$name" &
 if [ ! -f /dev/shm/$name-qn.look ];then
 while  [ k == k ];do
 echo >/dev/shm/$name-qn.look
-date=$(date +%H)
 qnxz;sc
 sleep 600
 done;fi
 }
+
  [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
 
 case "$1" in
 start)runsh & ;;
 restart|status|reload|stop) echo OK;;
 ym)mlym;exit;;
-esac
-
-case "$0" in
+*) case "$0" in
 /etc*|"$name"-autorun);;
-*)
-cp -rf $0 /etc/init.d/"$name"-autorun
+*) cp -rf $0 /etc/init.d/"$name"-autorun
 chmod 777 /etc/init.d/"$name"-autorun
 systemctl enable "$name"-autorun >/dev/null
 systemctl start "$name"-autorun ;;
+esac ;;
 esac
 
