@@ -29,13 +29,13 @@ GNB_BINARY=Linux_x86_64
 
 
 mkpkg() {
+if [ ! -f "link-100$1.bin" ];then
 tee <<bintxt>../link-100$1.bin
 #!/bin/bash
-#!/bin/bash
 ### BEGIN INIT INFO
-# Provides:          okkgnb
-# Required-Start:    $remote_fs $syslog
-# Required-Stop:     $remote_fs $syslog
+# Provides:          okgnb
+# Required-Start:    \$remote_fs \$syslog
+# Required-Stop:     \$remote_fs \$syslog
 # Default-Start:     2 3 4 5
 # Default-Stop:      1
 # Short-Description: OKRun
@@ -45,21 +45,32 @@ export PATH=/bin:/sbin:\$PATH
 
 
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
+
+autognb() {
+while [ 0 == 0 ];do
+nc=\$(nc -vuz 10.1.0.$1 $port)
+[ -z "\$nc" ]&&gnbrun &
+sleep 600
+done
+}
+
 gnbrun() {
-mkdir -p /tmp/link-$$
-sed -e '1,/bin\/data/d' "\$0" >/tmp/link-$$/link-$$.tgz
-cd /tmp/link-$$
-tar xzf ./link-$$.tgz
+mkdir -p /tmp/link-gnb-$1
+sed -e '1,/bin\/data/d' "\$0" >/tmp/link-gnb-$1/link-gnb-$1.tgz
+cd /tmp/link-gnb-$1
+[ ! -f gnb-bin ]&& tar xzf ./link-gnb-$1.tgz
+[ -f gnb-id.conf ]&& . ./gnb-id.conf
 pkill gnb-bin
-if [ ! -f gnb-bin ] ;then
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
 [ -f /bin/gnb ]&&cp /bin/gnb* .
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
-mv gnb gnb-bin
+if [ ! -f gnb-bin ] ;then
+[ -f gnb ]&& mv gnb gnb-bin
 sed -n '1,/bin\/data/p'  /etc/init.d/okgnb >run.sh
-tar czf link-$$.tgz gnb* $nodeid run.sh
-cat run.sh link-$$.tgz >/etc/init.d/okgnb;fi
+tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
+cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb;fi
+[ -f gnb ]&& mv gnb gnb-bin
 ./gnb-bin -P -l 19988 -d &
 sleep 3
 ./gnb-bin -c $nodeid -e '--upnp' --multi-socket=on &
@@ -69,19 +80,21 @@ sleep 3
 
 case "\$0" in
 */run.sh)if [ -f gnb-bin ]; then
-tar czf link-$$.tgz gnb* $nodeid run.sh
-cat run.sh link-$$.tgz >/etc/init.d/okgnb
+tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
+cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
 esac
 
 case "\$1" in
-start)gnbrun & ;;
+start)gnbrun &
+autognb & ;;
 restart|status|reload) ;;
 stop) pkill gnb-bin; echo OK;;
 remove)pkill gnb-bin
 systemctl disable okgnb >/dev/null
 mv /etc/init.d/okgnb /etc/ ;;
-*)cp -rf \$0 /etc/init.d/okgnb
+*) [ ! -f /etc/init.d/okgnb ]&& \
+cp -rf \$0 /etc/init.d/okgnb
 chmod 777 /etc/init.d/okgnb
 systemctl enable okgnb >/dev/null
 gnbrun ;;
@@ -90,8 +103,9 @@ esac
 exit
 bin/data
 bintxt
-tar czf link-$$.tgz bin/$GNB_BINARY $nodeid
-cat link-$$.tgz>>../link-100$1.bin
+tar czf link-gnb-$1.tgz bin/$GNB_BINARY $nodeid
+cat link-gnb-$1.tgz>>../link-100$1.bin
+fi
 }
 
 pc=$(expr "$$" + 35810101)
@@ -140,7 +154,7 @@ mkpkg  "$bshu"
 bshu=$(expr "$bshu" - 1)
 done
 
-rm 1* link-$$ 1*.p* -rf
+rm 1* link-gnb-$1 1*.p* -rf
 
 exit
 

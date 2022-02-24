@@ -33,8 +33,8 @@ cd "$dir"
 du|while read d1 d2 ;do
 cat <<homehtml>$d2/index.html
 <html>
-<title>$title </title>
-`<h1>$title </h1>
+title>$title </title>
+<h1>$title </h1>
 <hr>
 <p><a href="../">..</a></p>
 homehtml
