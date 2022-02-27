@@ -54,28 +54,51 @@ sleep 600
 done
 }
 
+gnbsrv() {
+sleep 60
+./gnb_ctl -b $nodeid/gnb.map -c|sed -e '/0\.0.0.0/d'|\
+sed -n '/wan_ipv4/p'|sed -e 's/:/ /g'>>gnb-ipv4.conf
+cat gnb-ipv4.conf|while read d1 d2 d3 ;do
+sed -i "/\$d2.\$d3/d" $nodeid/address.conf
+nc=\$(nc -vuz \$d2 \$d3)
+[ -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+done
+./gnb_ctl -b $nodeid/gnb.map -c|sed -e '/:::/d'|\
+sed -n '/wan_ipv6/p'|sed -e 's/:[:$]/ /g'|tr -d "\[\]">>gnb-ipv6.conf
+cat gnb-ipv6.conf|while read d1 d2 d3 ;do
+sed -i "/\$d2.\$d3/d" $nodeid/address.conf
+nc=\$(nc -vuz \$d2 \$d3)
+[ -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+done
+if [ ! -f .look ] ;then
+echo >.look
+tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
+cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
+gnbrun & ;fi
+
+}
+
 gnbrun() {
 mkdir -p /tmp/link-gnb-$1
 sed -e '1,/bin\/data/d' "\$0" >/tmp/link-gnb-$1/link-gnb-$1.tgz
+sed -n '1,/bin\/data/p' "\$0" >run.sh
 cd /tmp/link-gnb-$1
 [ ! -f gnb-bin ]&& tar xzf ./link-gnb-$1.tgz
+[ ! -f gnb-id.conf ]&& echo "pc=$pc">./gnb-id.conf
 [ -f gnb-id.conf ]&& . ./gnb-id.conf
 pkill gnb-bin
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
 [ -f /bin/gnb ]&&cp /bin/gnb* .
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
-if [ ! -f gnb-bin ] ;then
-[ -f gnb ]&& mv gnb gnb-bin
-sed -n '1,/bin\/data/p'  /etc/init.d/okgnb >run.sh
-tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
-cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb;fi
 [ -f gnb ]&& mv gnb gnb-bin
 ./gnb-bin -P -l 19988 -d &
 sleep 3
-./gnb-bin -c $nodeid -e '--upnp' --multi-socket=on &
-#./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p $pc -d &
+./gnb-bin -c $nodeid  --multi-socket=on &
+gnbsrv &
+#./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &
 }
+
 
 
 case "\$0" in
