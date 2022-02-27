@@ -74,7 +74,8 @@ if [ ! -f .look ] ;then
 echo >.look
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
 cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
-gnbrun & ;fi
+gnbrun &
+fi
 
 }
 
