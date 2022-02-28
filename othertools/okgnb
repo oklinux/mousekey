@@ -58,22 +58,30 @@ done
 }
 
 gnbsrv() {
-sleep 60
-./gnb_ctl -b $nodeid/gnb.map -c|sed -e '/0\.0.0.0/d'|\
-sed -n '/wan_ipv4/p'|sed -e 's/:/ /g'>>gnb-ipv4.conf
-cat gnb-ipv4.conf|while read d1 d2 d3 ;do
+sleep 20
+ljxx=\$(./gnb_ctl -b $nodeid/gnb.map -c)
+while [ ! -z "\$ljxx" ];do
+node=\$(echo "\$ljxx"|sed -n '1,/push_a/p')
+ljxx=\$(echo "\$ljxx"|sed -e '1,/push_a/d')
+echo "\$node"|sed -n '/node 1/p'|while read n1 n2;do
+echo "\$node"|sed -n '/wan_ipv4/p'|\
+sed -e 's/:/ /g'|while read d1 d2 d3;do
 sed -i "/|\$d2|\$d3/d" $nodeid/address.conf
 nc=\$(nc -vuz \$d2 \$d3 2>&1 )
 [ ! -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+[ ! -z "\$nc" ]&&echo "n|\$n2|\$d2|\$d3">>$nodeid/address.conf
 done
-./gnb_ctl -b $nodeid/gnb.map -c|sed -e '/:::/d'|\
-sed -n '/wan_ipv6/p'|sed -e 's/[\[|\]/ /g' >>gnb-ipv6.conf
-cat gnb-ipv6.conf|while read d1 d2 ;do
+echo "\$node"|sed -n '/wan_ipv6/p'|\
+sed -e 's/\[//' -e 's/]//'|while read d1 d2;do
 d3=\$(echo "\$d2"|sed -e 's/.*://')
-d2=\$(echo "\$d2"|sed -e "s/\$d3//")
+d2=\$(echo "\$d2"|sed -e "s/:\$d3//")
 sed -i "/|\$d2|\$d3/d" $nodeid/address.conf
 nc=\$(nc -vuz \$d2 \$d3 2>&1)
 [ ! -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+[ ! -z "\$nc" ]&&echo "n|\$n2|\$d2|\$d3">>$nodeid/address.conf
+done
+done
+sed -i '/|0$/d' $nodeid/address.conf
 done
 if [ ! -f .look ] ;then
 echo >.look
