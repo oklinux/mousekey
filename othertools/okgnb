@@ -29,7 +29,10 @@ GNB_BINARY=Linux_x86_64
 
 
 mkpkg() {
-if [ ! -f "link-100$1.bin" ];then
+if [ -f "../link-100$1.bin" ];then
+sed -e '1,/bin\/data/d' ../link-100$1.bin > link-gnb-$1.tgz
+else
+tar czf link-gnb-$1.tgz bin/$GNB_BINARY $nodeid;fi
 tee <<bintxt>../link-100$1.bin
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -59,16 +62,18 @@ sleep 60
 ./gnb_ctl -b $nodeid/gnb.map -c|sed -e '/0\.0.0.0/d'|\
 sed -n '/wan_ipv4/p'|sed -e 's/:/ /g'>>gnb-ipv4.conf
 cat gnb-ipv4.conf|while read d1 d2 d3 ;do
-sed -i "/\$d2.\$d3/d" $nodeid/address.conf
-nc=\$(nc -vuz \$d2 \$d3)
-[ -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+sed -i "/|\$d2|\$d3/d" $nodeid/address.conf
+nc=\$(nc -vuz \$d2 \$d3 2>&1 )
+[ ! -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
 done
 ./gnb_ctl -b $nodeid/gnb.map -c|sed -e '/:::/d'|\
-sed -n '/wan_ipv6/p'|sed -e 's/:[:$]/ /g'|tr -d "\[\]">>gnb-ipv6.conf
-cat gnb-ipv6.conf|while read d1 d2 d3 ;do
-sed -i "/\$d2.\$d3/d" $nodeid/address.conf
-nc=\$(nc -vuz \$d2 \$d3)
-[ -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+sed -n '/wan_ipv6/p'|sed -e 's/[\[|\]/ /g' >>gnb-ipv6.conf
+cat gnb-ipv6.conf|while read d1 d2 ;do
+d3=\$(echo "\$d2"|sed -e 's/.*://')
+d2=\$(echo "\$d2"|sed -e "s/\$d3//")
+sed -i "/|\$d2|\$d3/d" $nodeid/address.conf
+nc=\$(nc -vuz \$d2 \$d3 2>&1)
+[ ! -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
 done
 if [ ! -f .look ] ;then
 echo >.look
@@ -80,10 +85,6 @@ fi
 }
 
 gnbrun() {
-mkdir -p /tmp/link-gnb-$1
-sed -e '1,/bin\/data/d' "\$0" >/tmp/link-gnb-$1/link-gnb-$1.tgz
-sed -n '1,/bin\/data/p' "\$0" >run.sh
-cd /tmp/link-gnb-$1
 [ ! -f gnb-bin ]&& tar xzf ./link-gnb-$1.tgz
 [ ! -f gnb-id.conf ]&& echo "pc=$pc">./gnb-id.conf
 [ -f gnb-id.conf ]&& . ./gnb-id.conf
@@ -107,6 +108,10 @@ case "\$0" in
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
 cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
+*)mkdir -p /tmp/link-gnb-$1
+sed -e '1,/bin\/data/d' "\$0" >/tmp/link-gnb-$1/link-gnb-$1.tgz
+sed -n '1,/bin\/data/p' "\$0" >/tmp/link-gnb-$1/run.sh
+cd /tmp/link-gnb-$1 ;;
 esac
 
 case "\$1" in
@@ -127,9 +132,8 @@ esac
 exit
 bin/data
 bintxt
-tar czf link-gnb-$1.tgz bin/$GNB_BINARY $nodeid
 cat link-gnb-$1.tgz>>../link-100$1.bin
-fi
+
 }
 
 pc=$(expr "$$" + 35810101)
