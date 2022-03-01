@@ -65,23 +65,22 @@ node=\$(echo "\$ljxx"|sed -n '1,/push_a/p')
 ljxx=\$(echo "\$ljxx"|sed -e '1,/push_a/d')
 echo "\$node"|sed -n '/node 1/p'|while read n1 n2;do
 echo "\$node"|sed -n '/wan_ipv4/p'|\
-sed -e 's/:/ /g'|while read d1 d2 d3;do
-sed -i "/|\$d2|\$d3/d" $nodeid/address.conf
-nc=\$(nc -vuz \$d2 \$d3 2>&1 )
-[ ! -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
-[ ! -z "\$nc" ]&&echo "n|\$n2|\$d2|\$d3">>$nodeid/address.conf
+sed -e 's/:/ /g' -e '/0.0.0.0/d'|while read d1 d2 d3;do
+echo "\$n2 \$d2 \$d3">>gnb-ip.conf
 done
-echo "\$node"|sed -n '/wan_ipv6/p'|\
-sed -e 's/\[//' -e 's/]//'|while read d1 d2;do
+echo "\$node"|sed -n '/wan_ipv6/p'|sed -e '/:::/d' \
+-e 's/\[//' -e 's/]//'|while read d1 d2;do
 d3=\$(echo "\$d2"|sed -e 's/.*://')
 d2=\$(echo "\$d2"|sed -e "s/:\$d3//")
+echo "\$n2 \$d2 \$d3">>gnb-ip.conf
+done
+done
+done
+cat gnb-ip.conf|while read d1 d2 d3;do
 sed -i "/|\$d2|\$d3/d" $nodeid/address.conf
-nc=\$(nc -vuz \$d2 \$d3 2>&1)
-[ ! -z "\$nc" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
-[ ! -z "\$nc" ]&&echo "n|\$n2|\$d2|\$d3">>$nodeid/address.conf
-done
-done
-sed -i '/|0$/d' $nodeid/address.conf
+nc=\$(nc -vuz \$d2 \$d3 2>&1 |sed -e 's/.*udp.*/udp/g')
+[ ! "\$nc" == udp ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
+[ ! "\$nc" == udp ]&&echo "n|\$d1\$d2|\$d3">>$nodeid/address.conf
 done
 if [ ! -f .look ] ;then
 echo >.look
