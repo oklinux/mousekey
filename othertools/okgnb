@@ -60,6 +60,8 @@ done
 gnbsrv() {
 sleep 20
 ljxx=\$(./gnb_ctl -b $nodeid/gnb.map -c)
+cat gnb-ip.conf>>gnb-ip.log
+rm gnb-ip.conf
 while [ ! -z "\$ljxx" ];do
 node=\$(echo "\$ljxx"|sed -n '1,/push_a/p')
 ljxx=\$(echo "\$ljxx"|sed -e '1,/push_a/d')
@@ -76,10 +78,11 @@ echo "\$n2 \$d2 \$d3">>gnb-ip.conf
 done
 done
 done
+cat gnb-ip.log|while read d1 d2 d3;do
+[ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
+done
 cat gnb-ip.conf|while read d1 d2 d3;do
 nc=\$(nc -vuz \$d2 \$d3 2>&1 |sed -e 's/.*udp.*/udp/g')
-[ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
-[ -z "\$nc" ]&&sed -i "/\$d2.\$d3/d"  gnb-ip.onf
 [ "\$nc" == udp ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
 [ "\$nc" == udp ]&&echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
 done
