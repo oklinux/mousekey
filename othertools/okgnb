@@ -77,10 +77,11 @@ done
 done
 done
 cat gnb-ip.conf|while read d1 d2 d3;do
-[ ! -z m,"\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
 nc=\$(nc -vuz \$d2 \$d3 2>&1 |sed -e 's/.*udp.*/udp/g')
+[ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
+[ -z "\$nc" ]&&sed -i "/\$d2.\$d3/d"  gnb-ip.onf
 [ "\$nc" == udp ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
-[ "\$nc" == udp ]&&echo "n|\$d1|\$d2|\$d3">>$nodeid/address.conf
+[ "\$nc" == udp ]&&echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
 done
 if [ ! -f .look ] ;then
 echo >.look
