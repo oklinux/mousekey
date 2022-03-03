@@ -60,7 +60,6 @@ done
 gnbsrv() {
 sleep 20
 ljxx=\$(./gnb_ctl -b $nodeid/gnb.map -c)
-cat gnb-ip.conf>>gnb-ip.log
 rm gnb-ip.conf
 while [ ! -z "\$ljxx" ];do
 node=\$(echo "\$ljxx"|sed -n '1,/push_a/p')
@@ -78,6 +77,7 @@ echo "\$n2 \$d2 \$d3">>gnb-ip.conf
 done
 done
 done
+cat gnb-ip.conf>>gnb-ip.log
 cat gnb-ip.log|while read d1 d2 d3;do
 [ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
 done
@@ -86,8 +86,8 @@ nc=\$(nc -vuz \$d2 \$d3 2>&1 |sed -e 's/.*udp.*/udp/g')
 [ "\$nc" == udp ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
 [ "\$nc" == udp ]&&echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
 done
-if [ ! -f .look ] ;then
-echo >.look
+if [ ! -f /tmp/.okgnb.look ] ;then
+echo >/tmp/.okgnb.look
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
 cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
 gnbrun &
@@ -119,10 +119,10 @@ case "\$0" in
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
 cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
-*)mkdir -p /tmp/link-gnb-$1
-sed -e '1,/bin\/data/d' "\$0" >/tmp/link-gnb-$1/link-gnb-$1.tgz
-sed -n '1,/bin\/data/p' "\$0" >/tmp/link-gnb-$1/run.sh
-cd /tmp/link-gnb-$1 ;;
+*)mkdir -p /usr/share/okgnb-$1
+sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb-$1/link-gnb-$1.tgz
+sed -n '1,/bin\/data/p' "\$0" >/usr/share/okgnb-$1/run.sh
+cd /usr/share/okgnb-$1 ;;
 esac
 
 case "\$1" in
