@@ -51,7 +51,7 @@ export PATH=/bin:/sbin:\$PATH
 
 autognb() {
 while [ 0 == 0 ];do
-nc=\$(nc -vuz 10.1.0.$1 $port)
+nc=\$(nc -vuz 10.1.0.$1 $port 2>&1 )
 [ -z "\$nc" ]&&gnbrun &
 sleep 600
 done
@@ -60,7 +60,7 @@ done
 gnbsrv() {
 sleep 20
 ljxx=\$(./gnb_ctl -b $nodeid/gnb.map -c)
-rm gnb-ip.conf
+echo >gnb-ip.conf
 while [ ! -z "\$ljxx" ];do
 node=\$(echo "\$ljxx"|sed -n '1,/push_a/p')
 ljxx=\$(echo "\$ljxx"|sed -e '1,/push_a/d')
@@ -82,9 +82,7 @@ cat gnb-ip.log|while read d1 d2 d3;do
 [ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
 done
 cat gnb-ip.conf|while read d1 d2 d3;do
-nc=\$(nc -vuz \$d2 \$d3 2>&1 |sed -e 's/.*udp.*/udp/g')
-[ "\$nc" == udp ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
-[ "\$nc" == udp ]&&echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
+echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
 done
 if [ ! -f /tmp/.okgnb.look ] ;then
 echo >/tmp/.okgnb.look
