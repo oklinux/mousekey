@@ -48,6 +48,7 @@ export PATH=/bin:/sbin:\$PATH
 
 
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
+ [ \$(id -u) != "0" ] && exit
 
 autognb() {
 while [ 0 == 0 ];do
@@ -159,17 +160,20 @@ tee <<bintxt>../link-index.bin
 # Description:       Auto Start Run Server By sjchenkan
 ### END INIT INFO
 export PATH=/bin:/sbin:\$PATH
-}
+ [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
+ [ \$(id -u) != "0" ] && exit
+
+
 case "\$1" in
 start)/tmp/index-gnb -P -l 19988 --set-tun=off & ;;
 restart|status|reload) ;;
 stop) pkill index-gnb; echo OK;;
-remove)pkill index-gnb
+emove)pkill index-gnb
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
 *) cp -rf \$0 /etc/init.d/okgnb-lite
 sed -e '1,/bin\/data/d' "\$0" >/tmp/index-gnb
-chmod 777 /etc/init.d/okgnb-lite  /tmo/index-gnb
+chmod 777 /etc/init.d/okgnb-lite  /tmp/index-gnb
 systemctl enable okgnb-lite >/dev/null ;;
 esac
 
