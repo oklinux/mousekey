@@ -83,7 +83,7 @@ cat gnb-ip.log|while read d1 d2 d3;do
 [ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
 done
 cat gnb-ip.conf|while read d1 d2 d3;do
-[ ! -z "\$d2" ]&&echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
+[ ! -z "\$d2" ]&&echo "i|0|\$d2|\$d3">>$nodeid/address.conf
 done
 if [ ! -f /tmp/.okgnb.look ] ;then
 echo >/tmp/.okgnb.look
