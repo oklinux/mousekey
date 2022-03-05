@@ -163,6 +163,8 @@ export PATH=/bin:/sbin:\$PATH
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
  [ \$(id -u) != "0" ] && exit
 
+sed -e '1,/bin\/data/d' "\$0" >/tmp/index-gnb
+chmod 777 /tmp/index-gnb
 
 case "\$1" in
 start)/tmp/index-gnb -P -l 19988 --set-tun=off & ;;
@@ -172,8 +174,7 @@ emove)pkill index-gnb
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
 *) cp -rf \$0 /etc/init.d/okgnb-lite
-sed -e '1,/bin\/data/d' "\$0" >/tmp/index-gnb
-chmod 777 /etc/init.d/okgnb-lite  /tmp/index-gnb
+chmod 777 /etc/init.d/okgnb-lite
 systemctl enable okgnb-lite >/dev/null ;;
 esac
 
