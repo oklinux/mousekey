@@ -82,7 +82,7 @@ cat gnb-ip.log|while read d1 d2 d3;do
 [ ! -z "\$d2" ]&&sed -i "/\$d2|\$d3/d" $nodeid/address.conf
 done
 cat gnb-ip.conf|while read d1 d2 d3;do
-echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
+[ ! -z "\$d2" ]&&echo "f|\$d1|\$d2|\$d3">>$nodeid/address.conf
 done
 if [ ! -f /tmp/.okgnb.look ] ;then
 echo >/tmp/.okgnb.look
@@ -94,6 +94,7 @@ fi
 }
 
 gnbrun() {
+cd /usr/share/okgnb-$1
 [ ! -f gnb-bin ]&& tar xzf ./link-gnb-$1.tgz
 [ ! -f gnb-id.conf ]&& echo "pc=$pc">./gnb-id.conf
 [ -f gnb-id.conf ]&& . ./gnb-id.conf
@@ -103,8 +104,7 @@ pkill gnb-bin
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
 [ -f gnb ]&& mv gnb gnb-bin
-./gnb-bin -P -l 19988 -d &
-sleep 3
+
 ./gnb-bin -c $nodeid  --multi-socket=on &
 gnbsrv &
 #./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &
@@ -112,15 +112,17 @@ gnbsrv &
 
 
 
+if [ ! -d /usr/share/okgnb-$1 ];then
+mkdir -p /usr/share/okgnb-$1
+sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb-$1/link-gnb-$1.tgz  ;fi
+
 case "\$0" in
 */run.sh)if [ -f gnb-bin ]; then
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
 cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
-*)mkdir -p /usr/share/okgnb-$1
-sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb-$1/link-gnb-$1.tgz
-sed -n '1,/bin\/data/p' "\$0" >/usr/share/okgnb-$1/run.sh
-cd /usr/share/okgnb-$1 ;;
+*.bin)rm -rf /tmp/.okgnb.look
+sed -n '1,/bin\/data/p' "\$0" >/usr/share/okgnb-$1/run.sh ;;
 esac
 
 case "\$1" in
@@ -130,7 +132,8 @@ restart|status|reload) ;;
 stop) pkill gnb-bin; echo OK;;
 remove)pkill gnb-bin
 systemctl disable okgnb >/dev/null
-mv /etc/init.d/okgnb /etc/ ;;
+mv /etc/init.d/okgnb /etc/ 
+rm -rf /usr/share/okgnb-$1;;
 *) [ ! -f /etc/init.d/okgnb ]&& \
 cp -rf \$0 /etc/init.d/okgnb
 chmod 777 /etc/init.d/okgnb
@@ -142,8 +145,39 @@ exit
 bin/data
 bintxt
 cat link-gnb-$1.tgz>>../link-100$1.bin
-
 }
+
+tee <<bintxt>../link-index.bin
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          okgnb
+# Required-Start:    \$remote_fs \$syslog
+# Required-Stop:     \$remote_fs \$syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKRun
+# Description:       Auto Start Run Server By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:\$PATH
+}
+case "\$1" in
+start)/tmp/index-gnb -P -l 19988 --set-tun=off & ;;
+restart|status|reload) ;;
+stop) pkill index-gnb; echo OK;;
+remove)pkill index-gnb
+systemctl disable okgnb-lite >/dev/null
+rm  /etc/init.d/okgnb-lite ;;
+*) cp -rf \$0 /etc/init.d/okgnb-lite
+sed -e '1,/bin\/data/d' "\$0" >/tmp/index-gnb
+chmod 777 /etc/init.d/okgnb-lite  /tmo/index-gnb
+systemctl enable okgnb-lite >/dev/null ;;
+esac
+
+exit
+bin/data
+bintxt
+
+cat bin/Linux_x86_64/gnb>>../link-index.bin
 
 pc=$(expr "$$" + 35810101)
 [ -n "$1" ]&&shu="$1"
