@@ -98,7 +98,6 @@ gnbrun() {
 cd /usr/share/okgnb-$1
 [ ! -f gnb-bin ]&& tar xzf ./link-gnb-$1.tgz
 [ ! -f gnb-id.conf ]&& echo "pc=$pc">./gnb-id.conf
-[ -f gnb-id.conf ]&& . ./gnb-id.conf
 pkill gnb-bin
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
 [ -f /bin/gnb ]&&cp /bin/gnb* .
@@ -107,8 +106,6 @@ pkill gnb-bin
 [ -f gnb ]&& mv gnb gnb-bin
 
 ./gnb-bin -c $nodeid  --multi-socket=on &
-gnbsrv &
-#./gnb-bin -n $nodeid -l $port -i tun$1  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &
 }
 
 
@@ -163,19 +160,39 @@ export PATH=/bin:/sbin:\$PATH
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
  [ \$(id -u) != "0" ] && exit
 
-sed -e '1,/bin\/data/d' "\$0" >/tmp/index-gnb
-chmod 777 /tmp/index-gnb
+gnbrun() {
+sed -e '1,/bin\/data/d' "\$0" >/tmp/lite-gnb
+chmod 777 /tmp/lite-gnb
 
+[ -f /bin/gnb ]&&cp /bin/gnb /tmp/lite-gnb
+[ -f /usr/bin/gnb ]&&cp /usr/bin/gnb /tmp/lite-gnb
+[ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb /tmp/lite-gnb
+[ -f /tmp/lite-gnb ]&&cp /tmp/lite-gnb /tmp/index-gnb
+[ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
+/tmp/index-gnb -P -l 19988 --set-tun=off &
+sleep 2
+[ ! -z "\$nodeid" ]&&/tmp/lite-gnb -n \$nodeid -l \$port -i \$tun  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &
+
+}
 case "\$1" in
-start)/tmp/index-gnb -P -l 19988 --set-tun=off & ;;
+start)gnbrun & ;;
 restart|status|reload) ;;
-stop) pkill index-gnb; echo OK;;
-emove)pkill index-gnb
+stop) pkill index-gnb;pkill lite-gnb; echo OK;;
+remove)pkill index-gnb;pkill lite-gnb
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
+rmlite)pkill lite-gnb
+rm /etc/okgnb-id.conf;;
+1|2|3|4|5)[ -z "\$2" ]&&echo Not Password &&exit
+echo  "nodeid=\$(expr 1000 + \$1)
+port=\$(expr 19900 + \$1)
+tun=gnb\$1
+pc=\$2">/etc/okgnb-id.conf
+gnbrun & ;;
 *) cp -rf \$0 /etc/init.d/okgnb-lite
 chmod 777 /etc/init.d/okgnb-lite
-systemctl enable okgnb-lite >/dev/null ;;
+systemctl enable okgnb-lite >/dev/null
+gnbrun & ;;
 esac
 
 exit
@@ -218,7 +235,6 @@ cp *.public $c/ed25519/
 echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
 i|0|101.36.228.59|19988
-i|0|39.108.10.191|9001
 addr
 done
 
