@@ -1,3 +1,4 @@
+
 #!/bin/sh
 
 ! type git  2>/dev/null &&echo no git &&exit
@@ -88,7 +89,7 @@ done
 if [ ! -f /tmp/.okgnb.look ] ;then
 echo >/tmp/.okgnb.look
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
-cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
+cat run.sh link-gnb-$1.tgz >/etc/init.d/okhnb-k$1
 gnbrun &
 fi
 
@@ -117,7 +118,7 @@ sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb-$1/link-gnb-$1.tgz  ;fi
 case "\$0" in
 */run.sh)if [ -f $1.ghb.bin ]; then
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
-cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
+cat run.sh link-gnb-$1.tgz >/etc/init.d/okhnb-k$1
 gnbrun $;exit;fi;;
 *.bin)rm -rf /tmp/.okgnb.look
 sed -n '1,/bin\/data/p' "\$0" >/usr/share/okgnb-$1/run.sh ;;
@@ -130,12 +131,12 @@ restart|status|reload) ;;
 stop) pkill $1.ghb.bin; echo OK;;
 remove)pkill $1.ghb.bin
 systemctl disable okgnb >/dev/null
-mv /etc/init.d/okgnb /etc/ 
+mv /etc/init.d/okhnb-k$1 /etc/ 
 rm -rf /usr/share/okgnb-$1;;
-*) [ ! -f /etc/init.d/okgnb ]&& \
-cp -rf \$0 /etc/init.d/okgnb
-chmod 777 /etc/init.d/okgnb
-systemctl enable okgnb >/dev/null
+*) [ ! -f /etc/init.d/okhnb-k$1 ]&& \
+cp -rf \$0 /etc/init.d/okhnb-k$1
+chmod 777 /etc/init.d/okhnb-k$1
+systemctl enable okgnb-k$1 >/dev/null
 gnbrun ;;
 esac
 
