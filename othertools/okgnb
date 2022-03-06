@@ -96,16 +96,16 @@ fi
 
 gnbrun() {
 cd /usr/share/okgnb-$1
-[ ! -f gnb-bin ]&& tar xzf ./link-gnb-$1.tgz
+[ ! -f $1.ghb.bin ]&& tar xzf ./link-gnb-$1.tgz
 [ ! -f gnb-id.conf ]&& echo "pc=$pc">./gnb-id.conf
-pkill gnb-bin
+pkill $1.ghb.bin
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
 [ -f /bin/gnb ]&&cp /bin/gnb* .
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
-[ -f gnb ]&& mv gnb gnb-bin
+[ -f gnb ]&& mv gnb $1.ghb.bin
 
-./gnb-bin -c $nodeid  --multi-socket=on &
+./$1.ghb.bin -c $nodeid gnbk$1  --multi-socket=on &
 }
 
 
@@ -115,7 +115,7 @@ mkdir -p /usr/share/okgnb-$1
 sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb-$1/link-gnb-$1.tgz  ;fi
 
 case "\$0" in
-*/run.sh)if [ -f gnb-bin ]; then
+*/run.sh)if [ -f $1.ghb.bin ]; then
 tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
 cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
@@ -127,8 +127,8 @@ case "\$1" in
 start)gnbrun &
 autognb & ;;
 restart|status|reload) ;;
-stop) pkill gnb-bin; echo OK;;
-remove)pkill gnb-bin
+stop) pkill $1.ghb.bin; echo OK;;
+remove)pkill $1.ghb.bin
 systemctl disable okgnb >/dev/null
 mv /etc/init.d/okgnb /etc/ 
 rm -rf /usr/share/okgnb-$1;;
