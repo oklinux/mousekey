@@ -10,8 +10,10 @@
 ### END INIT INFO
 export PATH=/bin:/sbin:$PATH
 
-
+ 
 export PATH
+ [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+ [ $(id -u) != "0" ] && exit
 
 dir=
 
@@ -19,10 +21,11 @@ if [ -z "$dir" ];then
 for c in ../qnconf/qn-*.conf qn-*.conf ;do
 if [ -f "$c" ];then
 . "$c"
-sed -e "/^dir=/r $c" "$0" >"$name-qn.sh"
-sed -i "s/OKRun/$name-AutoStart/" "$name-qn.sh"
-sed -i "s/okauto/$name/" "$name-qn.sh"
-bash ./"$name-qn.sh";fi
+sed -e "/^dir=/r $c" "$0" >"/bin/okqn-$name"
+sed -i "s/OKRun/$name-AutoStart/" "/bin/okqn-$name"
+sed -i "s/okauto/$name/" "/bin/okqn-$name"
+chmod 777 "/bin/okqn-$name"
+bash "/bin/okqn-$name";fi
 done
 exit;fi
 
@@ -61,6 +64,7 @@ esac
 }
 
 sc() {
+[ ! -f "$dirt/.qn-$name.look" ]&& qnxz
 [ -d  "$dir/lroappps" ] &&cd "$dir"/lroapps &&\
 mkdir -p /tmp/http-$name/lroapps
 [ -d app-amd64 ]&&cp -rf app-* mips-* /tmp/http-$name/lroapps
@@ -71,25 +75,28 @@ qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local >/tmp/
 qshell qupload2 --src-dir /tmp/http-$name --bucket "$name" --rescan-local --overwrite >>/tmp/"$name"-qiniu.log
 
 qshell qupload2 --src-dir "$dir" --bucket "$name" --rescan-local >>/tmp/"$name"-qiniu.log
+
 sleep 30
 
 qshell listbucket "$name" -o /tmp/$name-files.list
 
 cd "$dir"
 
+qnxz &
+
 cat /tmp/$name-files.list|while read la lb lc ld le ;do
 if [ "$(date +%d%H)" == "3004" ];then
-cd "$dir"/ &&case "$la" in
-lroapps*)
-[ ! -f "$la" ]&&qshell delete "$name" "$la" ;;
-esac;fi
+[ ! -f "$la" ]&&qshell delete "$name" "$la" ;fi
 case "$la" in
 *.iso|*.rpm|*.tgz|*.deb)
 [ -f "$la" ]&&qshell chtype "$name" "$la" 1 ;;
 esac
 done
 }
+
 qnxz() {
+if [ ! -f /dev/shm/$name-qn.look ];then
+echo >/dev/shm/$name-qn.look
 mkdir -p "$dir"/
 cd "$dir"/
 qshell listbucket "$name" -o /tmp/$name-files.list
@@ -98,26 +105,26 @@ cat /tmp/$name-files.list|while read la lb lc ld le ;do
 mkdir -p $(dirname $la)
 wget "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
 fi;done
+echo >"$dir/.qn-$name.look"
+rm /dev/shm/$name-qn.look -rf;fi
 }
 
 runsh()  {
 qshell account "$ak" "$sk" "$name" &
-if [ ! -f /dev/shm/$name-qn.look ];then
 while  [ k == k ];do
-echo >/dev/shm/$name-qn.look
-qnxz;sc
+sc
 sleep 600
-done;fi
+done
 }
 
- [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
 
 case "$1" in
 start)runsh & ;;
 restart|status|reload|stop) echo OK;;
-ym)mlym;exit;;
+html)mlym;exit;;
+down)qnxz ;;
 *) case "$0" in
-/etc*|"$name"-autorun);;
+/etc*|*bin/*|okqn-"$name");;
 *) cp -rf $0 /etc/init.d/"$name"-autorun
 chmod 777 /etc/init.d/"$name"-autorun
 systemctl enable "$name"-autorun >/dev/null

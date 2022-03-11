@@ -25,7 +25,7 @@ port=$port
 pass=$pass
 ps=$psa
 sshtxet
-[ ! -z "4pass" ] &&sshpass -p $pass ssh-copy-id "$2" -p $port
+[ ! -z "4pass" ] && sshpass -p $pass ssh-copy-id "$2" -p $port
 }
 
 sshadd_a() {
@@ -85,6 +85,8 @@ exit ;;
 edit)
  [ -f ~/.okssh/$2 ] && nano ~/.okssh/$2 ;
 exit ;
+pass)
+[ -f ~/.okssh/$2 ] && . ~/.okssh/$2 && ssh $ssh -p $port ;;
 esac
 
 case $1 in
