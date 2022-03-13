@@ -134,7 +134,7 @@ rm -rf /usr/share/okgnb;;
 chmod 777 /etc/init.d/okgnb
 systemctl enable okgnb >/dev/null
 systemctl start okgnb >/dev/null
-\$0 start >/dev/null
+bash \$0 start >/dev/null
 ;;
 esac
 
