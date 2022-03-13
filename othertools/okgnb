@@ -30,9 +30,9 @@ GNB_BINARY=Linux_x86_64
 
 mkpkg() {
 if [ -f "../link-100$1.bin" ];then
-sed -e '1,/bin\/data/d' ../link-100$1.bin > link-gnb-$1.tgz
+sed -e '1,/bin\/data/d' ../link-100$1.bin > link-gnb.tgz
 else
-tar czf link-gnb-$1.tgz bin/$GNB_BINARY $nodeid;fi
+tar czf link-gnb.tgz bin/$GNB_BINARY $nodeid;fi
 tee <<bintxt>../link-100$1.bin
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -87,62 +87,61 @@ cat gnb-ip.conf|while read d1 d2 d3;do
 done
 if [ ! -f /tmp/.okgnb.look ] ;then
 echo >/tmp/.okgnb.look
-tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
-cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb$1
+tar czf link-gnb.tgz gnb* $nodeid run.sh
+cat run.sh link-gnb.tgz >/etc/init.d/okgnb
 gnbrun &
 fi
 
 }
 
 gnbrun() {
-cd /usr/share/okgnb-$1
-[ ! -f $1.ghb.bin ]&& tar xzf ./link-gnb-$1.tgz
-[ ! -f gnb-id.conf ]&& echo "pc=$pc">./gnb-id.conf
-pkill $1.ghb.bin
+cd /usr/share/okgnb
+[ ! -f ghb.bin ]&& tar xzf ./link-gnb.tgz
 [ -f ./bin/Linux_x86_64/gnb ]&&mv ./bin/Linux_x86_64/gnb* .
 [ -f /bin/gnb ]&&cp /bin/gnb* .
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb* .
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
-[ -f gnb ]&& mv gnb $1.ghb.bin
+[ -f gnb ]&& mv gnb ghb.bin
 
-./$1.ghb.bin -c $nodeid gnbk$1  --multi-socket=on &
+./ghb.bin -c $nodeid gnbk$1  --multi-socket=on &
 }
 
 
 
-if [ ! -d /usr/share/okgnb-$1 ];then
-mkdir -p /usr/share/okgnb-$1
-sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb-$1/link-gnb-$1.tgz  ;fi
+if [ ! -d /usr/share/okgnb ];then
+mkdir -p /usr/share/okgnb
+sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb/link-gnb.tgz  ;fi
 
 case "\$0" in
-*/run.sh)if [ -f $1.ghb.bin ]; then
-tar czf link-gnb-$1.tgz gnb* $nodeid run.sh
-cat run.sh link-gnb-$1.tgz >/etc/init.d/okgnb$1
+*/run.sh)if [ -f ghb.bin ]; then
+tar czf link-gnb.tgz gnb* $nodeid run.sh
+cat run.sh link-gnb.tgz >/etc/init.d/okgnb
 gnbrun $;exit;fi;;
 *.bin)rm -rf /tmp/.okgnb.look
-sed -n '1,/bin\/data/p' "\$0" >/usr/share/okgnb-$1/run.sh ;;
+sed -n '1,/bin\/data/p' "\$0" >/usr/share/okgnb/run.sh ;;
 esac
 
 case "\$1" in
 start)gnbrun &
 autognb & ;;
 restart|status|reload) ;;
-stop) pkill $1.ghb.bin; echo OK;;
-remove)pkill $1.ghb.bin
+stop) pkill ghb.bin; echo OK;;
+remove)pkill ghb.bin
 systemctl disable okgnb >/dev/null
-mv /etc/init.d/okgnb$1 /etc/ 
-rm -rf /usr/share/okgnb-$1;;
-*) cp -rf \$0 /etc/init.d/okgnb$1
-chmod 777 /etc/init.d/okgnb$1
-systemctl enable okgnb$1 >/dev/null
-systemctl start okgnb$1 >/dev/null
+mv /etc/init.d/okgnb /etc/
+rm -rf /usr/share/okgnb;;
+*) cp -rf \$0 /etc/init.d/okgnb
+chmod 777 /etc/init.d/okgnb
+systemctl enable okgnb >/dev/null
+systemctl start okgnb >/dev/null
+\$) start >/dev/null
 ;;
 esac
 
 exit
 bin/data
 bintxt
-cat link-gnb-$1.tgz>>../link-100$1.bin
+cat link-gnb.tgz>>../link-100$1.bin
 }
 
 tee <<bintxt>../link-index.bin
@@ -247,7 +246,7 @@ mkpkg  "$bshu"
 bshu=$(expr "$bshu" - 1)
 done
 
-rm 1* link-gnb-$1 1*.p* -rf
+rm 1* link-gnb 1*.p* -rf
 
 exit
 
