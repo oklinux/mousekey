@@ -162,6 +162,7 @@ export PATH=/bin:/sbin:\$PATH
 pzjd() {
 shu=10
 sjid=\$$
+route=\$$
 luyou=0
 while [ 40254 -lt "\$sjid" ]; do
 sjid=\$(expr "\$sjid" - 40254)
