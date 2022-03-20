@@ -103,7 +103,7 @@ cd /usr/share/okgnb
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
 [ -f gnb ]&& mv gnb ghb.bin
 
-./ghb.bin -c $nodeid gnbk$1  --multi-socket=on &
+./ghb.bin -c $nodeid -i gnb$1  -e "--upnp" --multi-socket=on &
 }
 
 
@@ -160,9 +160,10 @@ export PATH=/bin:/sbin:\$PATH
  [ \$(id -u) != "0" ] && exit
 
 pzjd() {
-shu=10
-sjid=\$$
-route=\$$
+shu=12
+[ -n "\$3" ]&& route="\$3"
+[ ! -n "\$3" ]&& route="\$$"
+sjid="\$route"
 luyou=0
 while [ 40254 -lt "\$sjid" ]; do
 sjid=\$(expr "\$sjid" - 40254)
@@ -173,16 +174,14 @@ route=\$(expr "\$route" - 254)
 luyou=\$(expr "\$luyou" + 1)
 done
 while [ "\$shu" != 0 ];do
-nodeid=\$(expr "\$shu" + 1000)
-lyb="\$nodeid|10.10.0.\$shu|255.255.255.0,\$lyb"
+nodeid=\$(expr "\$shu" + "\$sjid")
+lyb="\$nodeid|10.\$route.\$luyou.\$shu|255.255.255.255,\$lyb"
 shu=\$(expr "\$shu" - 1)
 done
-id=\$(expr 1000 + \$1)
-[ "\$1" == 0 ]&&id=\$sjid &&lyb="\$lyb,\$sjid|10.10.\$luyou.\$route|255.255.255.0"
 [ -z "\$2" ]&&echo Not Password &&exit
-echo  "nodeid=\$id
-port=\$(expr 19900 + \$sjid)
-tun=gnb\$1
+echo  "nodeid=\$(expr \$sjid + \$1)
+port=\$(expr 9000 + \$sjid)
+tun=gnb\$sjid
 route=\"\$lyb\"
 pc=\$2">/etc/okgnb-id.conf
 }
@@ -210,7 +209,7 @@ systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
-0|1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2;gnbrun & ;;
+1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
 *) cp -rf \$0 /etc/init.d/okgnb-lite
 chmod 777 /etc/init.d/okgnb-lite
 systemctl enable okgnb-lite >/dev/null
