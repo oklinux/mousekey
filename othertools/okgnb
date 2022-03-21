@@ -44,7 +44,7 @@ tee <<bintxt>../link-100$1.bin
 # Short-Description: OKRun
 # Description:       Auto Start Run Server By sjchenkan
 ### END INIT INFO
-export PATH=/bin:/sbin:\$PATH
+export PATH=/bin:/sbin:\$PATH:/usr/share/okgnb
 
 
  [ \$(id -u) != "0" ] && sudo bash "\$0" "\$@" &&  exit
@@ -103,7 +103,7 @@ cd /usr/share/okgnb
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb* .
 [ -f gnb ]&& mv gnb ghb.bin
 
-./ghb.bin -c $nodeid -i gnb$1  -e "--upnp" --multi-socket=on &
+./ghb.bin -c $nodeid -i gnb$1  -e "--upnp" --multi-socket=on --mtu=1280 &
 }
 
 
@@ -175,15 +175,18 @@ luyou=\$(expr "\$luyou" + 1)
 done
 while [ "\$shu" != 0 ];do
 nodeid=\$(expr "\$shu" + "\$sjid")
-lyb="\$nodeid|10.\$route.\$luyou.\$shu|255.255.255.255,\$lyb"
+lyb="\$nodeid|10.\$route.\$luyou.\$shu|255.255.255.0,\$lyb"
 shu=\$(expr "\$shu" - 1)
 done
 [ -z "\$2" ]&&echo Not Password &&exit
-echo  "nodeid=\$(expr \$sjid + \$1)
+nodeid=\$(expr \$sjid + \$1)
 port=\$(expr 9000 + \$sjid)
 tun=gnb\$sjid
 route=\"\$lyb\"
-pc=\$2">/etc/okgnb-id.conf
+pc=\$2
+
+[ -f /etc/okgnb-id.conf ]&& sed -i "/\$tun/d" /etc/okgnb-id.conf
+echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
 }
 
 gnbrun() {
@@ -194,10 +197,10 @@ chmod 777 /tmp/lite-gnb
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb /tmp/lite-gnb
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb /tmp/lite-gnb
 [ -f /tmp/lite-gnb ]&&cp /tmp/lite-gnb /tmp/index-gnb
-[ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
+pkill index-gnb
 /tmp/index-gnb -P -l 19988 --set-tun=off &
 sleep 2
-[ ! -z "\$nodeid" ]&&/tmp/lite-gnb -n \$nodeid -l \$port -r "\$route" -i \$tun  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &
+[ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
 }
 case "\$1" in
