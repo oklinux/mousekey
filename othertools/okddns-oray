@@ -1,0 +1,48 @@
+#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          okkipv6n
+# Required-Start:    $remote_fs $syslog
+# Required-Stop:     $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      1
+# Short-Description: OKDns
+# Description:       Auto Start Dns Server By sjchenkan
+### END INIT INFO
+export PATH=/bin:/sbin:$PATH
+okddns-oraydns() {
+while [ k = k ]; do
+cd /tmp
+[ -f ip6.log ]&& old=$(cat /tmp/ip6.log)
+for conf in /etc/okddns-oray*.cnf ;do
+if [ -f $conf ];then
+. $conf
+new=$(nc -tvz $addr 22 2>&1)
+case "$new" in
+*tcp*) ;;
+*)
+! wget -Ov6.log -ov6.tmp "http://$user:$pass@ddns.oray.com/ph/update?hostname=$addr"  && rm ip6.log -rf && old=""
+[ -f ip6.log ] && echo "$new"> /tmp/ip6.log
+echo $addr[OK] ;;
+esac
+fi;done
+sleep 90
+done
+}
+case "$1" in
+start) okddns-oraydns & ;;
+restart|status|reload|stop) echo not stop ;;
+*) [ $(id -u) != "0" ] && sudo bash $0 setup &&  exit
+cp -rf $0 /etc/init.d/okddns-oray
+chmod 777 /etc/init.d/okddns-oray
+systemctl enable okddns-oray >/dev/null
+systemctl start okddns-oray
+echo "请输入‘你的域名 User 密码’"&& read addr user pass
+[ -z "$addr" ] && exit
+[ -z "$pass" ] && bash $0 setup && exit
+tee <<conf>/etc/okddns-oray-$addr.cnf
+addr=$addr
+user=$user
+pass=$pass
+conf
+;;
+esac
