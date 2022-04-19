@@ -34,10 +34,10 @@ case "$1" in
 start) Noipdns & ;;
 restart|status|reload|stop) echo not stop ;;
 *) [ $(id -u) != "0" ] && sudo bash $0 setup &&  exit
-cp -rf $0 /etc/init.d/okipv6
-chmod 777 /etc/init.d/okipv6
-systemctl enable okipv6 >/dev/null
-systemctl start okipv6
+cp -rf $0 /etc/init.d/okddns-noip6
+chmod 777 /etc/init.d/okddns-noip6
+systemctl enable okddns-noip6 >/dev/null
+systemctl start okddns-noip6
 echo "请输入‘你的域名 密码’"&& read addr pass
 [ -z "$addr" ] && exit
 [ -z "$pass" ] && bash $0 setup && exit
