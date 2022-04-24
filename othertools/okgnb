@@ -110,7 +110,7 @@ cd /usr/share/okgnb
 
 mksysd() {
 mkdir -p /etc/init.d
- cp -rf $0 /etc/init.d/okgnb
+ cp -rf \$0 /etc/init.d/okgnb
 chmod 777 /etc/init.d/okgnb
 tee <<srfvtxt>/etc/systemd/system/okgnb.service
 [Unit]
@@ -227,7 +227,7 @@ sleep 2
 
 mksysd() {
 mkdir -p /etc/init.d
- cp -rf $0 /etc/init.d/okgnb-lite
+ cp -rf \$0 /etc/init.d/okgnb-lite
 chmod 777 /etc/init.d/okgnb-lite
 tee <<srfvtxt>/etc/systemd/system/okgnb-lite.service
 [Unit]

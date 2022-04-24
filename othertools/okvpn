@@ -217,6 +217,7 @@ done;fi
 }
 
 zidong() {
+mkdir -p /etc/init.d
 tee <<service>/etc/init.d/okvpn
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -239,6 +240,25 @@ start) /bin/okvpn auto 2>&1 >tmp/vpnook.log & ;;
 stop) echo not stop ;;
 esac
 service
+tee <<srfvtxt>/etc/systemd/system/okvpn.service
+[Unit]
+Description=OKVPN Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/okvpn start
+ExecReload= /etc/init.d/okvpn start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable okvpn >/dev/null
+systemctl start okvpn
+
 chmod +x /etc/init.d/okvpn
 if [ -x /sbin/chkconfig ];then
 chkconfig okvpn on
