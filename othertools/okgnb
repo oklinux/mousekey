@@ -108,6 +108,31 @@ cd /usr/share/okgnb
 
 
 
+mksysd() {
+mkdir -p /etc/init.d
+ cp -rf $0 /etc/init.d/okgnb
+chmod 777 /etc/init.d/okgnb
+tee <<srfvtxt>/etc/systemd/system/okgnb.service
+[Unit]
+Description=OKGNB Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/okgnb start
+ExecReload= /etc/init.d/okgnb start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable okgnb >/dev/null
+systemctl start okgnb
+}
+
+
 if [ ! -d /usr/share/okgnb ];then
 mkdir -p /usr/share/okgnb
 sed -e '1,/bin\/data/d' "\$0" >/usr/share/okgnb/link-gnb.tgz  ;fi
@@ -130,12 +155,8 @@ remove)pkill ghb.bin
 systemctl disable okgnb >/dev/null
 mv /etc/init.d/okgnb /etc/
 rm -rf /usr/share/okgnb;;
-*) cp -rf \$0 /etc/init.d/okgnb
-chmod 777 /etc/init.d/okgnb
-systemctl enable okgnb >/dev/null
-systemctl start okgnb >/dev/null
-bash \$0 start >/dev/null
-;;
+*)mksysd
+bash \$0 start >/dev/null;;
 esac
 
 exit
@@ -203,6 +224,31 @@ sleep 2
 [ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
 }
+
+mksysd() {
+mkdir -p /etc/init.d
+ cp -rf $0 /etc/init.d/okgnb-lite
+chmod 777 /etc/init.d/okgnb-lite
+tee <<srfvtxt>/etc/systemd/system/okgnb-lite.service
+[Unit]
+Description=OKGNB Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/okgnb-lite start
+ExecReload= /etc/init.d/okgnb-lite start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable okgnb-lite >/dev/null
+systemctl start okgnb-lite
+}
+
 case "\$1" in
 start)gnbrun & ;;
 restart|status|reload) ;;
@@ -213,11 +259,7 @@ rm  /etc/init.d/okgnb-lite ;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
 1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
-*) cp -rf \$0 /etc/init.d/okgnb-lite
-chmod 777 /etc/init.d/okgnb-lite
-systemctl enable okgnb-lite >/dev/null
-systemctl start okgnb-lite >/dev/null
-;;
+*)mksysd;;
 esac
 
 exit

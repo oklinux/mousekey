@@ -118,6 +118,31 @@ done
 }
 
 
+mksysd() {
+mkdir -p /etc/init.d
+ cp -rf $0 /etc/init.d/"$name"-autorun
+chmod 777 /etc/init.d/"$name"-autorun
+tee <<srfvtxt>/etc/systemd/system/"$name"-autorun.service
+[Unit]
+Description=OKAutoRun Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/$name-autorun start
+ExecReload= /etc/init.d/$name-autorun start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable "$name"-autorun >/dev/null
+systemctl start "$name"-autorun
+}
+
+
 case "$1" in
 start)runsh & ;;
 restart|status|reload|stop) echo OK;;
@@ -125,10 +150,7 @@ html)mlym;exit;;
 down)qnxz ;;
 *) case "$0" in
 /etc*|*bin/*|okqn-"$name");;
-*) cp -rf $0 /etc/init.d/"$name"-autorun
-chmod 777 /etc/init.d/"$name"-autorun
-systemctl enable "$name"-autorun >/dev/null
-systemctl start "$name"-autorun ;;
+*)mksysd ;;
 esac ;;
 esac
 
