@@ -93,48 +93,42 @@ done
 
 okfrp() {
 if type -p frpc $null ;then
-cnf=/etc/okfrp/okfrp.cnf
+cnf=/etc/okfrp/frpc.cnf
 lip="$2"
 [ -z "$lip" ]&& lip=127.0.0.1
 [ -f $cnf ] &&. $cnf
-[ -z "$server" ] && echo "请输入‘服务器IP 服务器端口  起始转发端口’"&& read server serverport remote_port
+[ -z "$server" ] && echo "请输入‘服务器IP 服务器端口  起始转发端口 token’"&& read server serverport remote_port token
 [ -z "$remote_port" ]&& servr="" && okfrp
+echo "\"$server:$remote_port\"" >/etc/okfrp/okfrp.cnf
 [ !  -f "$cnf" ]&& tee <<conf>$cnf
-server=$server
-serverport=$serverport
-remote_port=$remote_port
-conf
-if [ ! -z "$1" ];then
-tee <<conf>/etc/okfrp/frpc.cnf
 [common]
 server_addr = $server
 server_port = $serverport
-conf
-[ ! -z "$remote_port" ] && for ff in /etc/okfrp/*.conf ;do
-if [ -f "$ff" ] ;then
-remote_port=$(expr "$remote_port" + 1 )
-cat "$ff" >>/etc/okfrp/frpc.cnf
-fi;done
-conf="/etc/okfrp/$lip-$1.conf"
-[ ! -f "$conf" ] && tee <<confg>"$conf"
+token=$token
+
 [frp$remote_port]
 type = tcp
 local_ip =  $lip
-local_port = $1
-remote_port = $remote_port
-confg
-cat "$conf" >>/etc/okfrp/frpc.cnf
-testfrp "$1" &
-fi
+local_port=22,5900-5908
+remote_port=$remote_port,$(expr $remote_port + 1)-$(expr $remote_port + 9)
+conf
 testfrp &
-fi
+}
+
+testnet() {
+while [ k == k ];do
+sleep 9000
+! wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "www.baidu.com" &&\
+! wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "www.qq.com" &&reboot
+done
 }
 
 testfrp() {
 if type -p frpc ;then
+testnet &
 cnf=/etc/okfrp/okfrp.cnf
 [ -z "$1" ]&&[ -f $cnf ] &&. $cnf
-wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "$server:$remote_port"
+wget -T15 -t1 -O/tmp/okfrp.look -o/tmp/okfrp.tmp "$server"
 xx="$(cat /tmp/okfrp.look)"
 xx="$xx$(cat /tmp/okfrp.tmp|grep HTTP)"
 if [ -z "$xx" ];then
@@ -217,6 +211,27 @@ start) OKOFF &
 stop) echo not stop ;;
 esac
 service
+mkdir -p /etc/init.d
+cp -rf $0 /etc/init.d/okvncs-d
+chmod 777 /etc/init.d/okvncs-d
+tee <<srfvtxt>/etc/systemd/system/okvncs-d.service
+[Unit]
+Description=OKVNCs Deamon Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/okvncs-d start
+ExecReload= /etc/init.d/okvncs-d start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable okvncs-d >/dev/null
+systemctl start okvncs-d
 chmod +x /etc/init.d/okvncs-d
 sudo cp -rf "$0" /bin/okvncs
 chmod 777 /bin/okvncs
