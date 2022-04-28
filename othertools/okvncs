@@ -100,6 +100,7 @@ lip="$2"
 [ -z "$server" ] && echo "请输入‘服务器IP 服务器端口  起始转发端口 token’"&& read server serverport remote_port token
 [ -z "$remote_port" ]&& servr="" && okfrp
 echo "\"$server:$remote_port\"" >/etc/okfrp/okfrp.cnf
+rport="$remote_port,$(expr $remote_port + 1)-$(expr $remote_port + 9)"
 [ !  -f "$cnf" ]&& tee <<conf>$cnf
 [common]
 server_addr = $server
@@ -110,9 +111,10 @@ token=$token
 type = tcp
 local_ip =  $lip
 local_port=22,5900-5908
-remote_port=$remote_port,$(expr $remote_port + 1)-$(expr $remote_port + 9)
+remote_port=$rport
 conf
 testfrp &
+fi
 }
 
 testnet() {
