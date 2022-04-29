@@ -1024,9 +1024,33 @@ if [[ "${run_function}" == "1" ]]; then
 else
     exit 0
 fi
-
 }
 
+mksysd() {
+[ $(id -u) != "0" ] && sudo bash $0 setup &&  exit
+[ $(id -u) != "0" ] && exit
+mkdir -p /etc/init.d
+ cp -rf $0 /etc/init.d/okddns
+chmod 777 /etc/init.d/okddns
+tee <<srfvtxt>/etc/systemd/system/okddns.service
+[Unit]
+Description=OKAutoRun Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/okddns start
+ExecReload= /etc/init.d/okddns start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
+systemctl enable okddns >/dev/null
+systemctl start okddns
+}
 
 # 根据输入参数执行对应函数
 case "$1" in
@@ -1038,13 +1062,8 @@ aconfig) main_fun_only_config ;;
 arestore) main_fun_restore_settings ;;
 aversion) main_fun_show_version ;;
 aclearn)main_fun_clearn_logs ;;
-*) [ $(id -u) != "0" ] && sudo bash $0 setup &&  exit
-[ $(id -u) != "0" ] && exit
-cp -rf $0 /etc/init.d/okddns
-chmod 777 /etc/init.d/okddns
-systemctl enable okddns >/dev/null
-ddnsconfig
-systemctl start okddns
+*) ddnsconfig
+mksysd
 echo -e "${color_blue_start}===OKDDNS域名动态IP自动解析小脚本===${color_end}
 使用方法 (Usage):
 $0                  配置并执行脚本

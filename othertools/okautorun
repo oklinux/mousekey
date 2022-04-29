@@ -1,4 +1,4 @@
-#!/bin/bash
+         #!/bin/bash
 ### BEGIN INIT INFO
 # Provides:          okkautorun
 # Required-Start:    $remote_fs $syslog
@@ -10,21 +10,38 @@
 ### END INIT INFO
 export PATH=/bin:/sbin:$PATH
 [ -f /etc/okautorun ]&& sh /etc/okautorun &
-
- [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
-case "$1" in
-start|restart|status|reload|stop) echo OK;;
-edit)nano /etc/okautorun ;;
-*)cp -rf $0 /etc/init.d/okautorun
+mksysd() {
+mkdir -p /etc/init.d
+ cp -rf $0 /etc/init.d/okautorun
 chmod 777 /etc/init.d/okautorun
 case "$0" in
 /bin*|okautorun) ;;
 *)cp -rf $0 /bin/okautorun
 chmod 777 /bin/okautorun ;;
 esac
-echo "$@" >>/etc/okautorun
+tee <<srfvtxt>/etc/systemd/system/okautorun.service
+[Unit]
+Description=OKAutoRun Service
+After=network.target
+
+[Service]
+Type=simple
+User=nobody
+Restart=on-failure
+RestartSec=5s
+ExecStart= /etc/init.d/okautorun start
+ExecReload= /etc/init.d/okautorun start
+
+[Install]
+WantedBy=multi-user.target
+srfvtxt
 systemctl enable okautorun >/dev/null
 systemctl start okautorun
-;;
-esac
+}
 
+ [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+case "$1" in
+start|restart|status|reload|stop) echo OK;;
+edit)nano /etc/okautorun ;;
+*) mksysd;;
+esac
