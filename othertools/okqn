@@ -36,7 +36,7 @@ cd "$dir"
 du|while read d1 d2 ;do
 cat <<homehtml>$d2/index.html
 <html>
-title>$title </title>
+<title>$title </title>
 <h1>$title </h1>
 <hr>
 <p><a href="../">..</a></p>
@@ -85,11 +85,21 @@ cd "$dir"
 qnxz &
 
 cat /tmp/$name-files.list|while read la lb lc ld le ;do
-if [ "$(date +%d%H)" == "3004" ];then
-[ ! -f "$la" ]&&qshell delete "$name" "$la" ;fi
 case "$la" in
 *.iso|*.rpm|*.tgz|*.deb)
 [ -f "$la" ]&&qshell chtype "$name" "$la" 1 ;;
+esac
+done
+[ $(date +%H) == "03" ]&&qnsc
+}
+
+qnsc() {
+qshell listbucket "$name" -o /tmp/$name-files.list
+cat /tmp/$name-files.list|while read la lb lc ld le ;do
+case "$la" in
+_log/*)qshell delete "$name" "$la" &;;
+*)[ -f "$dir/.qnlook.list" ]&&\
+[ ! -f "$dir/$la" ]&&qshell delete "$name" "$la" &;;
 esac
 done
 }
@@ -105,7 +115,7 @@ cat /tmp/$name-files.list|while read la lb lc ld le ;do
 mkdir -p $(dirname $la)
 wget "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
 fi;done
-echo >"$dir/.qn-$name.look"
+echo >>"$dir/.qn-$name.look"
 rm /dev/shm/$name-qn.look -rf;fi
 }
 
@@ -148,6 +158,7 @@ start)runsh & ;;
 restart|status|reload|stop) echo OK;;
 html)mlym;exit;;
 down)qnxz ;;
+del)qnsc ;;
 *) case "$0" in
 /etc*|*bin/*|okqn-"$name");;
 *)mksysd ;;
