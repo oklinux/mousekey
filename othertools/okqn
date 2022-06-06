@@ -99,6 +99,7 @@ cat /tmp/$name-files.list|while read la lb lc ld le ;do
 case "$la" in
 _log/*)qshell delete "$name" "$la" &;;
 *)[ -f "$dir/.qnlook.list" ]&&\
+[ -d $(dirname "$dir/$la") ]&&\
 [ ! -f "$dir/$la" ]&&qshell delete "$name" "$la" &;;
 esac
 done
@@ -120,7 +121,9 @@ rm /dev/shm/$name-qn.look -rf;fi
 }
 
 runsh()  {
+[ ! -f /tmp/.qnacc.look ]&&rm $HOME/.qshell -rf
 qshell account "$ak" "$sk" "$name" &
+echo >/tmp/.qnacc.look
 while  [ k == k ];do
 sc
 sleep 600
