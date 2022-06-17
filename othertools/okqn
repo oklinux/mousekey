@@ -142,7 +142,6 @@ After=network.target
 
 [Service]
 Type=simple
-User=nobody
 Restart=on-failure
 RestartSec=5s
 ExecStart= /etc/init.d/$name-autorun start
