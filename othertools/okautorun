@@ -9,7 +9,10 @@
 # Description:       Auto Start Run Server By sjchenkan
 ### END INIT INFO
 export PATH=/bin:/sbin:$PATH
-[ -f /etc/okautorun ]&& sh /etc/okautorun &
+startsrv() {
+[ -f /etc/okautorun ]&& bash /etc/okautorun&&echo [OK....]
+sleep 2
+}
 mksysd() {
 mkdir -p /etc/init.d
  cp -rf $0 /etc/init.d/okautorun
@@ -25,11 +28,10 @@ Description=OKAutoRun Service
 After=network.target
 
 [Service]
-Type=simple
-Restart=on-failure
+Type=Simspe
 RestartSec=5s
-ExecStart= /etc/init.d/okautorun start
-ExecReload= /etc/init.d/okautorun start
+ExecStart=/bin/bash /etc/init.d/okautorun startsrv
+ExecReload=/bin/bash /etc/init.d/okautorun startsrv
 
 [Install]
 WantedBy=multi-user.target
@@ -39,8 +41,13 @@ systemctl start okautorun
 }
 
  [ $(id -u) != "0" ] && sudo bash" $0" "$@" &&  exit
+ [ $(id -u) != "0" ] && exit
 case "$1" in
-start|restart|status|reload|stop) echo OK;;
-edit)nano /etc/okautorun ;;
-*) mksysd;;
+start|restart)startsrv &;;
+startsrv)startsrv ;;
+status|reload|stop) echo OK;;
+edit)nano /etc/okautorun
+startsrv;;
+*) mksysd
+[ ! -z "$1" ]&&echo "$@ &">>/etc/okautorun;;
 esac

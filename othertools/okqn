@@ -144,8 +144,8 @@ After=network.target
 Type=simple
 Restart=on-failure
 RestartSec=5s
-ExecStart= /etc/init.d/$name-autorun start
-ExecReload= /etc/init.d/$name-autorun start
+ExecStart= /etc/init.d/$name-autorun startsrv
+ExecReload= /etc/init.d/$name-autorun startsrv
 
 [Install]
 WantedBy=multi-user.target
@@ -157,6 +157,7 @@ systemctl start "$name"-autorun
 
 case "$1" in
 start)runsh & ;;
+startsrv)runsh;;
 restart|status|reload|stop) echo OK;;
 html)mlym;exit;;
 down)qnxz ;;
