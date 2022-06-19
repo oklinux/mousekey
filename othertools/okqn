@@ -25,7 +25,7 @@ sed -e "/^dir=/r $c" "$0" >"/bin/okqn-$name"
 sed -i "s/OKRun/$name-AutoStart/" "/bin/okqn-$name"
 sed -i "s/okauto/$name/" "/bin/okqn-$name"
 chmod 777 "/bin/okqn-$name"
-bash "/bin/okqn-$name";fi
+bash "/bin/okqn-$name" setup;fi
 done
 exit;fi
 
@@ -82,7 +82,7 @@ qshell listbucket "$name" -o /tmp/$name-files.list
 
 cd "$dir"
 
-qnxz &
+qnxz
 
 cat /tmp/$name-files.list|while read la lb lc ld le ;do
 case "$la" in
@@ -161,6 +161,7 @@ startsrv)runsh;;
 restart|status|reload|stop) echo OK;;
 html)mlym;exit;;
 down)qnxz ;;
+setup)mksysd;;
 del)qnsc ;;
 *) case "$0" in
 /etc*|*bin/*|okqn-"$name");;
