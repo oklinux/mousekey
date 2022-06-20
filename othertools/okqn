@@ -114,7 +114,7 @@ qshell listbucket "$name" -o /tmp/$name-files.list
 cat /tmp/$name-files.list|while read la lb lc ld le ;do
 [ ! -f "$la" ]&& if [ -z $(yz "$la") ];then
 mkdir -p $(dirname $la)
-wget "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
+wget -t999 -T15 "$url/$la" -O "$la.tmp" &&mv "$la.tmp" "$la"
 fi;done
 echo >>"$dir/.qn-$name.look"
 rm /dev/shm/$name-qn.look -rf;fi
@@ -142,10 +142,9 @@ After=network.target
 
 [Service]
 Type=simple
-Restart=on-failure
 RestartSec=5s
-ExecStart= /etc/init.d/$name-autorun startsrv
-ExecReload= /etc/init.d/$name-autorun startsrv
+ExecStart=/bin/bash /etc/init.d/$name-autorun startsrv
+ExecReload=/bin/bash /etc/init.d/$name-autorun startsrv
 
 [Install]
 WantedBy=multi-user.target

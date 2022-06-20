@@ -28,7 +28,7 @@ Description=OKAutoRun Service
 After=network.target
 
 [Service]
-Type=Simspe
+Type=Simple
 RestartSec=5s
 ExecStart=/bin/bash /etc/init.d/okautorun startsrv
 ExecReload=/bin/bash /etc/init.d/okautorun startsrv
@@ -49,5 +49,6 @@ status|reload|stop) echo OK;;
 edit)nano /etc/okautorun
 startsrv;;
 *) mksysd
-[ ! -z "$1" ]&&echo "$@ &">>/etc/okautorun;;
+[ ! -z "$1" ]&&echo "$@ &">>/etc/okautorun
+[ -z "$@" ]&&startsrv &;;
 esac
