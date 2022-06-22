@@ -50,5 +50,5 @@ edit)nano /etc/okautorun
 startsrv;;
 *) mksysd
 [ ! -z "$1" ]&&echo "$@ &">>/etc/okautorun
-[ -z "$@" ]&&startsrv &;;
+[ -z "$1" ]&&startsrv &;;
 esac

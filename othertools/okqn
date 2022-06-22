@@ -36,6 +36,8 @@ cd "$dir"
 du|while read d1 d2 ;do
 cat <<homehtml>$d2/index.html
 <html>
+<meta charset="utf-8">
+<meta http-equiv="X-UA-Compatible" content="IE=edge">
 <title>$title </title>
 <h1>$title </h1>
 <hr>

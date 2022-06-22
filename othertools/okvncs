@@ -139,10 +139,23 @@ fi
 fi
 }
 doapt() {
-type -p dpkg $null && for d in $deb ;do
+yzml dpkg --help>/dev/null
+[  "$fh" == 11 ]&& for d in $deb ;do
 for a in apt-get apt yum dnf ;do
-type -p $a $null && sudo $a install $d -y >/dev/null && break
+yzml $a
+[  "$fh" == 11 ]&&sudo $a install $d -y>/dev/null &&break
 done;done
+}
+
+yzml() {
+fh=00
+mllj=$(echo "$PATH"|sed -e 's/:/ /g')
+for ss in $mllj ;do
+case $1 in
+-fo)[ -f  "$ss/$2" ]&&echo "1"&&break ;;
+*)[ -f  "$ss/$1" ]&&fh=11&&break ;;
+esac
+done
 }
 
 inst() {
@@ -187,7 +200,7 @@ tee <<service>/etc/init.d/okvncs-d
 # Description:       Auto Start VNC Server By sjchenkan
 ### END INIT INFO
 export PATH=/bin:/sbin:\$PATH
-OKOFF() {
+rundeamon() {
 [ -f /etc/okoff ]&& . /etc/okoff
 while [ k = k ]; do
 case \`date +%H\` in
@@ -202,14 +215,14 @@ xx="\$xx\$(cat /tmp/okfrp.tmp|grep HTTP)"
 if [ -z "\$xx" ];then
 frpc -c /etc/okfrp/frpc.cnf >/tmp/okfrp.log &
 fi;fi
+echo [OK]
 sleep 2500 ;;
 esac
 done
-echo [OK]
 }
 case "\$1" in
-start) OKOFF &
-;;
+start) rundeamon &;;
+startsrv)rundeamon;;
 stop) echo not stop ;;
 esac
 service
@@ -223,10 +236,9 @@ After=network.target
 
 [Service]
 Type=simple
-Restart=on-failure
 RestartSec=5s
-ExecStart= /etc/init.d/okvncs-d start
-ExecReload= /etc/init.d/okvncs-d start
+ExecStart=/bin/bash /etc/init.d/okvncs-d startsrv
+ExecReload=/bin/bash /etc/init.d/okvncs-d startsrv
 
 [Install]
 WantedBy=multi-user.target
@@ -239,7 +251,6 @@ chmod 777 /bin/okvncs
 useradd vncuser -m -d /home/vncserver
 vncpw
 if type -p systemctl ;then
-systemctl disable xrdp
 systemctl enable okvncs-d
 elif [ -x /sbin/chkconfig ];then
 chkconfig okvncs-d on
@@ -298,4 +309,3 @@ auto) autosrv & ;;
 *)inst
 sudo -u vncuser  "$0" run 2>&1 >/dev/null &;;
 esac
-
