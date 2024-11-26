@@ -8,8 +8,10 @@ cd
 
 cd gnb_build
 
-
-GNB_DIR=$(dirname $0)
+case "$0" in
+/)GNB_DIR=$(dirname $0) ;;
+*)GNB_DIR=$(pwd)/$(dirname $0);;
+esac
 
 #GNB_BINARY=FreeBSD_amd64
 
