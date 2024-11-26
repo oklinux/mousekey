@@ -207,7 +207,7 @@ route=\"\$lyb\"
 pc=\$2
 
 [ -f /etc/okgnb-id.conf ]&& sed -i "/\$tun/d" /etc/okgnb-id.conf
-echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '101.36.228.59/19988' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
+echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '101.36.228.59/9188' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
 }
 
 gnbrun() {
@@ -219,7 +219,7 @@ chmod 777 /tmp/lite-gnb
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb /tmp/lite-gnb
 [ -f /tmp/lite-gnb ]&&cp /tmp/lite-gnb /tmp/index-gnb
 pkill index-gnb
-/tmp/index-gnb -P -l 19988 --set-tun=off &
+/tmp/index-gnb -P -l 9188 --set-tun=off &
 sleep 2
 [ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
@@ -301,7 +301,7 @@ for c in ${GNB_DIR}/1*/ ;do
 cp *.public $c/ed25519/
 echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
-i|0|101.36.228.59|19988
+i|0|47.236.139.20|9188
 addr
 done
 
