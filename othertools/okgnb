@@ -1,12 +1,15 @@
 #!/bin/sh
 
+
+
+if [ ! -d /var/okgnb/gnb_build ];then
+[ $(id -u) != 0 ]&&sudo bash $0 $1&&exit
+mkdir /var/okgnb
+cd /var/okgnb
 ! type git  2>/dev/null &&echo no git &&exit
-
-cd
-
-[ ! -d gnb_build ]&& ! git clone https://github.com/gnbdev/gnb_build &&exit
-
-cd gnb_build
+! git clone https://github.com/gnbdev/gnb_build &&exit
+#cd gnb_build&&make&&make install
+fi
 
 case "$0" in
 /)GNB_DIR=$(dirname $0) ;;
@@ -29,7 +32,10 @@ GNB_BINARY=Linux_x86_64
 #GNB_BINARY=openwrt/x86_64
 #GNB_BINARY=openwrt/ramips-mt76x8
 
-
+cd
+mkdir -p gnb-link
+cd gnb-link
+cp -rf /var/okgnb/gnb_build/bin .
 mkpkg() {
 if [ -f "../link-100$1.bin" ];then
 sed -e '1,/bin\/data/d' ../link-100$1.bin > link-gnb.tgz
@@ -158,6 +164,9 @@ systemctl disable okgnb >/dev/null
 mv /etc/init.d/okgnb /etc/
 rm -rf /usr/share/okgnb;;
 *)mksysd
+echo "GNB网络密钥安装完成
+要删除本密钥请执行\$0 remove
+本密钥生成时间：$(date)"
 bash \$0 start >/dev/null;;
 esac
 
@@ -261,7 +270,10 @@ rm  /etc/init.d/okgnb-lite ;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
 1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
-*)mksysd;;
+*)mksysd
+echo "本文件的作用有：
+\$0 安装指引服务器节点
+\$0 <本机号> <密码> <机器数>@快速组网";;
 esac
 
 exit
@@ -278,12 +290,11 @@ bshu=$shu
 
 
 mkconf() {
-mkdir -p ${GNB_DIR}/$nodeid/ed25519/
-mkdir -p ${GNB_DIR}/$nodeid/security/
-#cp -r ${GNB_DIR}/conf_tpl/1001/script ${GNB_DIR}/$nodeid/
-${GNB_DIR}/bin/$GNB_BINARY/gnb_crypto -c -p $nodeid.private -k $nodeid.public
-cp $nodeid.public $nodeid.private ${GNB_DIR}/$nodeid/security/
-tee <<conf>$GNB_DIR/$nodeid/node.conf
+mkdir -p $nodeid/ed25519/
+mkdir -p $nodeid/security/
+bin/$GNB_BINARY/gnb_crypto -c -p $nodeid.private -k $nodeid.public
+cp $nodeid.public $nodeid.private $nodeid/security/
+tee <<conf>$nodeid/node.conf
 nodeid $nodeid
 listen  $port
 conf
@@ -299,7 +310,7 @@ shu=$(expr "$shu" - 1)
 done
 
 
-for c in ${GNB_DIR}/1*/ ;do
+for c in 1*/ ;do
 cp *.public $c/ed25519/
 echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
@@ -315,7 +326,7 @@ mkpkg  "$bshu"
 bshu=$(expr "$bshu" - 1)
 done
 
-rm 1* link-gnb 1*.p* -rf
+rm bin 1* link-gnb 1*.p* -rf
 
 exit
 
