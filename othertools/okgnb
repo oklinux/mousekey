@@ -226,7 +226,7 @@ echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188'
 }
 
 gnbrun() {
- if [ -f /tmp/lite-gnb ];then
+if [ ! -f /tmp/lite-gnb ];then
 sed -e '1,/bin\/data/d' "\$0" >/tmp/lite-gnb
 chmod 777 /tmp/lite-gnb
 [ -f /bin/gnb ]&&cp /bin/gnb /tmp/lite-gnb
@@ -239,6 +239,11 @@ pkill index-gnb
 sleep 2
 [ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
+}
+autognb() {
+sleep 3600
+gnbrun &
+autognb &
 }
 
 mksysd() {
@@ -266,7 +271,8 @@ systemctl start okgnb-lite
 }
 
 case "\$1" in
-start)gnbrun & ;;
+start)gnbrun & 
+autognb $;;
 restart|status|reload) ;;
 stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
