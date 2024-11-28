@@ -16,6 +16,7 @@ case "$0" in
 *)GNB_DIR=$(pwd)/$(dirname $0);;
 esac
 
+ srvip=47.236.139.20
 #GNB_BINARY=FreeBSD_amd64
 
 GNB_BINARY=Linux_x86_64
@@ -33,8 +34,9 @@ GNB_BINARY=Linux_x86_64
 #GNB_BINARY=openwrt/ramips-mt76x8
 
 cd
-mkdir -p gnb-link
-cd gnb-link
+mkdir -p gnb-link/.tmp
+cd gnb-link/.tmp
+
 cp -rf /var/okgnb/gnb_build/bin .
 mkpkg() {
 if [ -f "../link-100$1.bin" ];then
@@ -193,6 +195,8 @@ export PATH=/bin:/sbin:\$PATH
 
 pzjd() {
 shu=12
+srvip=$srvip
+[ ! -z "$4" ]&&srvip=$4
 [ -n "\$3" ]&& route="\$3"
 [ ! -n "\$3" ]&& route="\$$"
 sjid="\$route"
@@ -218,7 +222,7 @@ route=\"\$lyb\"
 pc=\$2
 
 [ -f /etc/okgnb-id.conf ]&& sed -i "/\$tun/d" /etc/okgnb-id.conf
-echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '101.36.228.59/9188' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
+echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
 }
 
 gnbrun() {
@@ -314,7 +318,7 @@ for c in 1*/ ;do
 cp *.public $c/ed25519/
 echo "$route">$c/route.conf
 tee <<addr>$c/address.conf
-i|0|47.236.139.20|9188
+i|0|$srvip|9188
 addr
 done
 
