@@ -132,8 +132,8 @@ Type=simple
 User=nobody
 Restart=on-failure
 RestartSec=5s
-ExecStart= /etc/init.d/okgnb start
-ExecReload= /etc/init.d/okgnb start
+ExecStart=/etc/init.d/okgnb startsys
+ExecReload=/etc/init.d/okgnb startsys
 
 [Install]
 WantedBy=multi-user.target
@@ -161,6 +161,7 @@ start)gnbrun &
 autognb & ;;
 restart|status|reload) ;;
 stop) pkill ghb.bin; echo OK;;
+startsys)gnbrun&&autognb;;
 remove)pkill ghb.bin
 systemctl disable okgnb >/dev/null
 mv /etc/init.d/okgnb /etc/
@@ -260,8 +261,8 @@ Type=simple
 User=nobody
 Restart=on-failure
 RestartSec=5s
-ExecStart= /etc/init.d/okgnb-lite start
-ExecReload= /etc/init.d/okgnb-lite start
+ExecStart=/etc/init.d/okgnb-lite startsys
+ExecReload=/etc/init.d/okgnb-lite startsys
 
 [Install]
 WantedBy=multi-user.target
@@ -278,6 +279,7 @@ stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
+startsys)gnbrun&&autognb;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
 1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
