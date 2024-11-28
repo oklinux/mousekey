@@ -222,17 +222,18 @@ route=\"\$lyb\"
 pc=\$2
 
 [ -f /etc/okgnb-id.conf ]&& sed -i "/\$tun/d" /etc/okgnb-id.conf
-echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
+echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">/etc/okgnb-id.conf
 }
 
 gnbrun() {
+ if [ -f /tmp/lite-gnb ];then
 sed -e '1,/bin\/data/d' "\$0" >/tmp/lite-gnb
 chmod 777 /tmp/lite-gnb
-
 [ -f /bin/gnb ]&&cp /bin/gnb /tmp/lite-gnb
 [ -f /usr/bin/gnb ]&&cp /usr/bin/gnb /tmp/lite-gnb
 [ -f usr/local/bin/gnb ]&&cp /usr/local/bin/gnb /tmp/lite-gnb
 [ -f /tmp/lite-gnb ]&&cp /tmp/lite-gnb /tmp/index-gnb
+fi
 pkill index-gnb
 /tmp/index-gnb -P -l 9188 --set-tun=off &
 sleep 2
@@ -277,7 +278,8 @@ rm /etc/okgnb-id.conf;;
 *)mksysd
 echo "本文件的作用有：
 \$0 安装指引服务器节点
-\$0 <本机号> <密码> <机器数>@快速组网";;
+\$0 <起始号> <密码> <本机号>@快速组网
+如：\$0 8000 111111 2";;
 esac
 
 exit
@@ -333,4 +335,5 @@ done
 rm bin 1* link-gnb 1*.p* -rf
 
 exit
+
 
