@@ -129,7 +129,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=nobody
+User=root
+group=root
 Restart=on-failure
 RestartSec=5s
 ExecStart=/etc/init.d/okgnb startsys
@@ -138,6 +139,7 @@ ExecReload=/etc/init.d/okgnb startsys
 [Install]
 WantedBy=multi-user.target
 srfvtxt
+systemctl daemon-reload
 systemctl enable okgnb >/dev/null
 systemctl start okgnb
 }
@@ -258,8 +260,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=nobody
-Restart=on-failure
+User=root
+Group=root
 RestartSec=5s
 ExecStart=/etc/init.d/okgnb-lite startsys
 ExecReload=/etc/init.d/okgnb-lite startsys
@@ -267,6 +269,7 @@ ExecReload=/etc/init.d/okgnb-lite startsys
 [Install]
 WantedBy=multi-user.target
 srfvtxt
+systemctl daemon-reload
 systemctl enable okgnb-lite >/dev/null
 systemctl start okgnb-lite
 }
