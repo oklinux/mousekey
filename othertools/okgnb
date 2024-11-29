@@ -243,11 +243,7 @@ sleep 2
 [ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
 }
-autognb() {
-sleep 3600
-gnbrun &
-autognb &
-}
+
 
 mkbin() {
 if [ ! -d /var/okgnb/opengnb ];then
@@ -286,15 +282,14 @@ systemctl start okgnb-lite
 }
 
 case "\$1" in
-start)gnbrun & 
-autognb $;;
+start)gnbrun & ;;
 build)mkbin;;
 restart|status|reload) ;;
 stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
-startsys)gnbrun&&autognb;;
+startsys)gnbrun;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
 1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
