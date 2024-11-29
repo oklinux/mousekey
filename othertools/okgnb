@@ -225,7 +225,7 @@ route=\"\$lyb\"
 pc=\$2
 
 [ -f /etc/okgnb-id.conf ]&& sed -i "/\$tun/d" /etc/okgnb-id.conf
-echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">/etc/okgnb-id.conf
+echo "/tmp/lite-gnb -e \"--upnp\" -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">/etc/okgnb-id.conf
 }
 
 gnbrun() {
@@ -247,6 +247,17 @@ autognb() {
 sleep 3600
 gnbrun &
 autognb &
+}
+
+mkbin() {
+if [ ! -d /var/okgnb/opengnb ];then
+[ \$(id -u) != 0 ]&&sudo bash \$0 \$1 \$2 \$3&&exit
+mkdir /var/okgnb
+cd /var/okgnb
+! type git  2>/dev/null &&echo no git &&exit
+! git clone https://github.com/gnbdev/opengnb &&exit
+cd opengnb&&make&&make install
+fi
 }
 
 mksysd() {
@@ -277,6 +288,7 @@ systemctl start okgnb-lite
 case "\$1" in
 start)gnbrun & 
 autognb $;;
+build)mkbin;;
 restart|status|reload) ;;
 stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
