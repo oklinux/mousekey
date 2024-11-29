@@ -199,26 +199,26 @@ export PATH=/bin:/sbin:\$PATH
 pzjd() {
 shu=12
 srvip=$srvip
-[ ! -z "$4" ]&&srvip=$4
+[ ! -z "\$4" ]&&srvip="\$4"
 [ -n "\$3" ]&& route="\$3"
-[ ! -n "\$3" ]&& route="\$$"
+[ ! -n "\$3" ]&& route="1010"
 sjid="\$route"
 luyou=0
-while [ 40254 -lt "\$sjid" ]; do
-sjid=\$(expr "\$sjid" - 40254)
-[ "\$sjid" -lt 65253 ]&&route=\$sjid
+while [ 254 -lt "\$sjid" ]; do
+sjid=\$(expr "\$sjid" - 254)
+[ "\$sjid" -lt 99 ]&&route=\$sjid
 done
 while [ 254 -lt "\$route" ]; do
 route=\$(expr "\$route" - 254)
 luyou=\$(expr "\$luyou" + 1)
 done
 while [ "\$shu" != 0 ];do
-nodeid=\$(expr "\$shu" + "\$sjid")
+nodeid=\$(expr "\$shu" + "\$sjid" + 1000)
 lyb="\$nodeid|10.\$route.\$luyou.\$shu|255.255.255.0,\$lyb"
 shu=\$(expr "\$shu" - 1)
 done
 [ -z "\$2" ]&&echo Not Password &&exit
-nodeid=\$(expr \$sjid + \$1)
+nodeid=\$(expr \$sjid + \$1 + 1000)
 port=\$(expr 9000 + \$sjid)
 tun=gnb\$sjid
 route=\"\$lyb\"
