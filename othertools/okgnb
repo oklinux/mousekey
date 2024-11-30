@@ -2,13 +2,13 @@
 
 
 
-if [ ! -d /var/okgnb/gnb_build ];then
+if [ ! -d /var/okgnb/opengnb  ];then
 [ $(id -u) != 0 ]&&sudo bash $0 $1&&exit
 mkdir /var/okgnb
 cd /var/okgnb
 ! type git  2>/dev/null &&echo no git &&exit
-! git clone https://github.com/gnbdev/gnb_build &&exit
-#cd gnb_build&&make&&make install
+! git clone https://github.com/gnbdev/opengnb  &&exit
+ cd opengnb &&make -f Makefile.linux &&make -f Makefile.linux  install
 fi
 
 case "$0" in
@@ -37,12 +37,12 @@ cd
 mkdir -p gnb-link/.tmp
 cd gnb-link/.tmp
 
-cp -rf /var/okgnb/gnb_build/bin .
+cp -rf /var/okgnb/opengnb/bin/* .
 mkpkg() {
 if [ -f "../link-100$1.bin" ];then
 sed -e '1,/bin\/data/d' ../link-100$1.bin > link-gnb.tgz
 else
-tar czf link-gnb.tgz bin/$GNB_BINARY $nodeid;fi
+tar czf link-gnb.tgz gnb* $nodeid;fi
 tee <<bintxt>../link-100$1.bin
 #!/bin/bash
 ### BEGIN INIT INFO
@@ -201,7 +201,7 @@ shu=12
 srvip=$srvip
 [ ! -z "\$4" ]&&srvip="\$4"
 [ -n "\$3" ]&& route="\$3"
-[ ! -n "\$3" ]&& route="1010"
+[ ! -n "\$3" ]&& route="1"
 sjid="\$route"
 luyou=0
 while [ 254 -lt "\$sjid" ]; do
@@ -252,7 +252,7 @@ mkdir /var/okgnb
 cd /var/okgnb
 ! type git  2>/dev/null &&echo no git &&exit
 ! git clone https://github.com/gnbdev/opengnb &&exit
-cd opengnb&&make&&make install
+cd opengnb&&make -f Makefile.linux &&make -f Makefile.linux  install&&cp -rf bin/* /usr/bin/
 fi
 }
 
@@ -296,15 +296,15 @@ rm /etc/okgnb-id.conf;;
 *)mksysd
 echo "本文件的作用有：
 \$0 安装GNB指引服务器节点
-\$0 <本机号> <密码> <起始ID>@快速组网
-如：\$0 2 111111 2000";;
+\$0 <本机号> <密码> [起始ID]@快速组网
+如：\$0 2 11111111 2000";;
 esac
 
 exit
 bin/data
 bintxt
 
-cat bin/Linux_x86_64/gnb>>../link-index.bin
+cat gnb>>../link-index.bin
 
 pc=$(expr "$$" + 35810101)
 [ -n "$1" ]&&shu="$1"
@@ -316,7 +316,7 @@ bshu=$shu
 mkconf() {
 mkdir -p $nodeid/ed25519/
 mkdir -p $nodeid/security/
-bin/$GNB_BINARY/gnb_crypto -c -p $nodeid.private -k $nodeid.public
+./gnb_crypto -c -p $nodeid.private -k $nodeid.public
 cp $nodeid.public $nodeid.private $nodeid/security/
 tee <<conf>$nodeid/node.conf
 nodeid $nodeid
