@@ -252,8 +252,16 @@ mkdir /var/okgnb
 cd /var/okgnb
 ! type git  2>/dev/null &&echo no git &&exit
 ! git clone https://github.com/gnbdev/opengnb &&exit
-cd opengnb&&make -f Makefile.linux &&make -f Makefile.linux  install&&cp -rf bin/* /usr/bin/
 fi
+cd opengnb&&make -f Makefile.linux &&make -f Makefile.linux  install&&cp -rf bin/* /usr/bin/
+
+}
+
+daemon() {
+while [ true ];do
+gnbrun
+sleep 3600
+done
 }
 
 mksysd() {
@@ -284,12 +292,12 @@ systemctl start okgnb-lite
 case "\$1" in
 start)gnbrun & ;;
 build)mkbin;;
-restart|status|reload) ;;
+startsys)daemon;;
+estart|status|reload) ;;
 stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
-startsys)gnbrun;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
 1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
@@ -299,7 +307,6 @@ echo "本文件的作用有：
 \$0 <本机号> <密码> [起始ID]@快速组网
 如：\$0 2 11111111 2000";;
 esac
-
 exit
 bin/data
 bintxt
