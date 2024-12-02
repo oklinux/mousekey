@@ -197,11 +197,13 @@ export PATH=/bin:/sbin:\$PATH
  [ \$(id -u) != "0" ] && exit
 
 pzjd() {
-shu=12
+shu=199
 srvip=$srvip
 [ ! -z "\$4" ]&&srvip="\$4"
 [ -n "\$3" ]&& route="\$3"
-[ ! -n "\$3" ]&& route="1"
+[ ! -n "\$3" ]&& route="10"
+[ ! -n "\$1" ]&&exit
+[ 199 -lt "\$1" ]&&exit
 sjid="\$route"
 luyou=0
 while [ 254 -lt "\$sjid" ]; do
@@ -300,7 +302,7 @@ systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
-1|2|3|4|5|6|7|8|9|10)pzjd \$1 \$2 \$3;gnbrun & ;;
+1*|2*|3*|4*|5*|6*|7*|8*|9*)pzjd \$1 \$2 \$3;gnbrun & ;;
 *)mksysd
 echo "本文件的作用有：
 \$0 安装GNB指引服务器节点
