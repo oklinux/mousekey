@@ -122,6 +122,7 @@ mksysd() {
 mkdir -p /etc/init.d
  cp -rf \$0 /etc/init.d/okgnb
 chmod 777 /etc/init.d/okgnb
+if type -a systemctl 2>&1 >/dev/null ;then
 tee <<srfvtxt>/etc/systemd/system/okgnb.service
 [Unit]
 Description=OKGNB Service
@@ -142,6 +143,7 @@ srfvtxt
 systemctl daemon-reload
 systemctl enable okgnb >/dev/null
 systemctl start okgnb
+fi
 }
 
 
@@ -165,6 +167,7 @@ restart|status|reload) ;;
 stop) pkill ghb.bin; echo OK;;
 startsys)gnbrun&&autognb;;
 remove)pkill ghb.bin
+type -a systemctl 2>&1 >/dev/null &&\
 systemctl disable okgnb >/dev/null
 mv /etc/init.d/okgnb /etc/
 rm -rf /usr/share/okgnb;;
@@ -227,7 +230,15 @@ route=\"\$lyb\"
 pc=\$2
 
 [ -f /etc/okgnb-id.conf ]&& sed -i "/\$tun/d" /etc/okgnb-id.conf
-echo "/tmp/lite-gnb -e \"--upnp\" -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">/etc/okgnb-id.conf
+echo "/tmp/lite-gnb -n \$nodeid -l \$port -r \$route -i \$tun  -I '\$srvip/9188' --multi-socket=on -p \$pc -d &">>/etc/okgnb-id.conf
+}
+
+tjupnp() {
+[ -f /etc/okgnb-id.conf ]&& sed -i "/gnb /gnb -e \"--upnp\" -n/g" /etc/okgnb-id.conf
+pkill lite-gnb&&gnbrun
+}
+scpz() {
+[ -f /etc/okgnb-id.conf ]&& sed -i "/ \$1/d" /etc/okgnb-id.conf
 }
 
 gnbrun() {
@@ -240,7 +251,7 @@ chmod 777 /tmp/lite-gnb
 [ -f /tmp/lite-gnb ]&&cp /tmp/lite-gnb /tmp/index-gnb
 fi
 pkill index-gnb
-/tmp/index-gnb -P -l 9188 --set-tun=off &
+/tmp/index-gnb -P -l 9188 --set-tun=off >/dev/null &
 sleep 2
 [ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
@@ -270,6 +281,7 @@ mksysd() {
 mkdir -p /etc/init.d
  cp -rf \$0 /etc/init.d/okgnb-lite
 chmod 777 /etc/init.d/okgnb-lite
+if type -a systemctl 2>&1 >/dev/null ;then
 tee <<srfvtxt>/etc/systemd/system/okgnb-lite.service
 [Unit]
 Description=OKGNB Service
@@ -289,6 +301,7 @@ srfvtxt
 systemctl daemon-reload
 systemctl enable okgnb-lite >/dev/null
 systemctl start okgnb-lite
+fi
 }
 
 case "\$1" in
@@ -298,8 +311,11 @@ startsys)daemon;;
 estart|status|reload) ;;
 stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
+type -a systemctl 2>&1 >/dev/null &&\
 systemctl disable okgnb-lite >/dev/null
 rm  /etc/init.d/okgnb-lite ;;
+upnp)tjupnp;;
+del)scpz $1;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
 1*|2*|3*|4*|5*|6*|7*|8*|9*)pzjd \$1 \$2 \$3;gnbrun & ;;
