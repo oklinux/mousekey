@@ -2,7 +2,7 @@
 
 
 
-if [ ! -d /var/okgnb/opengnb  ];then
+if [ ! -d /var/okgnb/opengnb/bin ];then
 [ $(id -u) != 0 ]&&sudo bash $0 $1&&exit
 mkdir /var/okgnb
 cd /var/okgnb
@@ -251,7 +251,7 @@ chmod 777 /tmp/lite-gnb
 [ -f /tmp/lite-gnb ]&&cp /tmp/lite-gnb /tmp/index-gnb
 fi
 pkill index-gnb
-/tmp/index-gnb -P -l 9188 --set-tun=off >/dev/null &
+[ -f /etc/okgnb.index ]&&/tmp/index-gnb -P -l 9188 --set-tun=off >/dev/null &
 sleep 2
 [ -f /etc/okgnb-id.conf ]&& . /etc/okgnb-id.conf
 
@@ -309,6 +309,9 @@ start)gnbrun & ;;
 build)mkbin;;
 startsys)daemon;;
 estart|status|reload) ;;
+index)echo >/etc/okgnb.index
+gnbrun;;
+rmindex)rm /etc/okgnb.index;;
 stop) pkill index-gnb;pkill lite-gnb; echo OK;;
 remove)pkill index-gnb;pkill lite-gnb
 type -a systemctl 2>&1 >/dev/null &&\
@@ -318,7 +321,8 @@ upnp)tjupnp;;
 del)scpz $1;;
 rmlite)pkill lite-gnb
 rm /etc/okgnb-id.conf;;
-1*|2*|3*|4*|5*|6*|7*|8*|9*)pzjd \$1 \$2 \$3;gnbrun & ;;
+1*|2*|3*|4*|5*|6*|7*|8*|9*)
+pzjd \$1 \$2 \$3;gnbrun & ;;
 *)mksysd
 echo "本文件的作用有：
 \$0 安装GNB指引服务器节点
