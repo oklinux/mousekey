@@ -1,0 +1,131 @@
+#!/bin/bash
+
+xzdeb() {
+dq=$(pwd)
+debmc=""
+mkdir -p /var/okpkg/.look
+cd /var/okpkg/.look
+sd=/dev/shm/okapps-list.look
+[ ! -f $sd ]&&rm ./*Packages ./*.deb -rf
+echo "sleep 85533;rm $sd">$sd;sh $sd &
+echo "$JX"|while read ja jb jc jd je;do
+if [ ! -z "$jc" -a ! -z "$jd" ] ;then
+xzdeb1 "$jb/dists/$jc/$jd/binary-i386/Packages-$je"
+xzdeb1 "$jb/dists/$jc/$jd/binary-amd64/Packages-$je"
+xzdeb1 "$jb/dists/$jc/$jd/binary-mips64le/Packages-$je"
+xzdeb1 "$jb/dists/$jc/$jd/binary-loong64/Packages-$je"
+fi;done
+for i in $XZAPP ;do
+xzdeb1 $i
+done
+for c in *.down ;do
+case "$c" in
+*_*)
+b=$(echo "$c"|sed -e 's/_.*_//g')
+b=$(echo "$b"|sed -e 's/_.*.\.deb//g')
+mv "$c" "$b" ;;
+esac
+done
+down=1
+for c in *.down ;do
+if [ -f "$c" ];then
+cat "$c" >>down-$down.sh
+rm "$c" -rf
+down=$(expr $down + 1)
+[ "$down" == 6 ]&& down=1
+fi;done
+for c in down*.sh ;do
+if [ -f "$c" ];then
+echo "rm $c">>$c
+sh "$c" &
+fi;done
+cd "$dq"
+}
+
+
+deblook() {
+if [ ! -f "/var/okpkg/.look/look.list" ]; then
+ls /var/okpkg/.look/ |sed -e 's/\.look//g'>>"/var/okpkg/.look/look.list"
+rm /var/okpkg/.look/*.look;fi
+sed -i 's/\./-/g' "/var/okpkg/.look/look.list"
+l=$(basename "$1"|sed -e 's/\./-/g')
+lo=$(sed -n "/^$l/p" "/var/okpkg/.look/look.list")
+[ -z "$lo"  ]&&echo "$l">>"/var/okpkg/.look/look.list"
+[ ! -z "$lo" ] &&echo 1
+}
+
+xzdeb1() {
+case $1 in
+*--nodown--*)
+url=$(echo "$1"|sed -e 's:--nodown--.*::g')
+nodown=$(echo "$1"|sed -e 's/.*--nodown--//g')
+nodown="$(echo "$nodown"|sed -e 's:/: :g')"
+xzdeb1 "$url"
+nodown="";;
+dir-*|*-/-)
+preurl=$(echo "$1"|sed -e 's/dir-http/http/g')
+rrl=$(echo "$preurl"|sed -e 's:-/-.*:/:g')
+for name in [a-z] [0-9] lib[a-z] ;do
+kkdeblb=$(curl "$url"|sed -n ":$name/\":p"|\
+sed -e 's/.*href="//g' |\
+sed -e 's/\".*//g' |\
+sed -e 's/<.*//g' )
+for ci in $kkdeblb;do
+xzdeb1 $ib$ci-/-$ib
+done
+done ;;
+*-/-*)
+ia=$(echo $1|sed -e 's:.*-/-::g')
+ib=$(echo $1|sed -e 's:-/-.*:/:g')
+kkdeblb=$(curl $ib|sed -n "/$ia/p"|\
+sed -e 's/.*href="//g' |\
+sed -e 's/\".*//g' |\
+sed -e 's/<.*//g' )
+for ci in $kkdeblb;do
+xzdeb1 $ib$ci
+done ;;
+*/|deb-*)
+url=$(echo "$1"|sed -e 's/deb-http/http/g')
+deblb=$(curl "$url"|sed -n "/\.deb\"/p")
+deblb=$(echo "$deblb"|sed -e 's/deb".*/deb/g')
+deblb=$(echo "$deblb"|sed -e "s/.*href=\"//g")
+deblb=$(echo "$deblb"|sed -e "s/.*\"http/http/g")
+ia=""
+ic=$1
+xzdeb1 deb;;
+*/dists*)
+ia=$(echo $1|sed -e 's:.*Packages-::g')
+ib=$(echo $1|sed -e 's:Packages-.*:Packages:g')
+ic=$(echo $1|sed -e 's:/dists/.*:/:g')
+id=$(echo "$ib"|sed -e 's:[/|\:]:-:g')
+[ ! -f "$id" ] && curl "$ib" > "$id" 2>/dev/null
+for deblb in $(cat "$id"|sed -n "/Filename:/p"|\
+sed -e "s/Filename://g") ;do
+case $deblb in
+*/$ia*)xzdeb1 deb ;;
+esac
+done;;
+deb)
+echo $deblb >>$ML/.DEB.LIST
+cd /var/okpkg/.look
+for d in $deblb ;do
+case "$d" in
+*_ppc*|*_armhf*);;
+http*)c=$(basename $d)
+if [ -z "$(deblook "$c")" ] ;then
+echo "[ ! -f \"$c\" ] && wget -c -N \"$d\" && $0 $c">$c.down ;fi;;
+*)c=$(basename $d)
+for i in $nodown;do
+case "$c" in
+$i*)deblook "$c" ;;
+esac
+done
+if [ -z "$(deblook "$c")" ] ;then
+echo "[ ! -f \"$c\" ] && wget -c -N \"$ic$d\" && $0 $c">$c.down  ;fi;;
+esac
+done
+;;
+esac
+
+}
+
