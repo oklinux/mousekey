@@ -1,5 +1,11 @@
 #!/bin/bash
 
+if [ -f /etc/okpkg.conf ];then
+. /etc/okpkg.conf
+else
+sed -E '1,/\/build\/data/d' $0>/etc/okpkg.conf
+fi
+
 xzdeb() {
 dq=$(pwd)
 debmc=""
@@ -27,18 +33,15 @@ mv "$c" "$b" ;;
 esac
 done
 down=1
-for c in *.down ;do
+for c in "$1"*.down ;do
 if [ -f "$c" ];then
-cat "$c" >>down-$down.sh
-rm "$c" -rf
-down=$(expr $down + 1)
-[ "$down" == 6 ]&& down=1
-fi;done
-for c in down*.sh ;do
-if [ -f "$c" ];then
-echo "rm $c">>$c
-sh "$c" &
-fi;done
+echo "$c ?"
+read u
+if [ "$u" == "y" ];then
+sh "$c"
+c=$(echo "$c"|sed -e 's/\.down//g'
+installdeb "$c"
+fi;fi;done
 cd "$dq"
 }
 
@@ -128,4 +131,52 @@ done
 esac
 
 }
+
+pack( ) {
+tee <TXT
+# HOW TO EDIT THIS FILE:
+# The "handy ruler" below makes it easier to edit a package description. Line
+# up the first '|' above the ':' following the base package name, and the '|'
+# on the right side marks the last column you can put a character in. You must
+# make exactly 11 lines for the formatting to be correct. It's also
+# customary to leave one space after the ':'.
+
+              |-----handy-ruler------------------------------------------------------|
+TXT
+}
+
+arch() {
+case $1 in
+*loongarch64*|*Loong64*)
+mkdir control
+xz -d data.tar.xz
+xz -d control.tar.xz
+cd control
+tar xvf ../control.tar
+cd ../build
+tar xvf ../data.tar
+mkdir install
+cd install
+pack>slack-desc
+pkg=$(sed -n '/Package:/p' ../../control/control|sed -e 's/Package://g')
+desc=$(sed -n '/Description:/,99p'  ../../control/control|sed -e 's/Description://g'|sed -e "s/^/$pkg:/g")
+echo "$desc">>slack-desc
+[ -f ../../control ]&&cp ../../control/post doinst.sh
+cd..
+tar cvf ../$pkg.tar *
+xz -c ../$pkg.tar
+
+;;
+esac
+}
+
+
+installdeb() {
+mkdir /tmp/okpkg/build
+file=$(basename $1)
+cp $1 /tmp/okpkg
+cd /tmp/okpkg
+ar -x $file
+
+
 
