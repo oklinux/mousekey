@@ -14,7 +14,8 @@ sshuoming='''
 自动按会话环境选择输入后端，也可手动指定：
   python3 ./mousekey.py --backend pynput          # X11，默认
   python3 ./mousekey.py --backend evdev           # X11/Wayland 通用，需 python-evdev 与 input/uinput 权限
-  python3 ./mousekey.py --backend evdev --device /dev/input/event4
+  python3 ./mousekey.py --backend ctypes          # 纯标准库直读内核设备，零第三方依赖，老系统防 X 崩溃
+  python3 ./mousekey.py --backend ctypes --device /dev/input/event4
   设备路径也可用环境变量 MOUSEKEY_DEVICE 指定。
 作者信息：
 作者：陈欧侃<sjchenkan@qq.com>
@@ -27,7 +28,52 @@ sshuoming='''
 import os
 import sys
 import time
+import glob
+import ctypes
 import tempfile
+
+# 内核输入事件常量（linux/input-event-codes.h）
+EV_SYN=0x00; EV_KEY=0x01; EV_REL=0x02
+SYN_REPORT=0x00
+REL_X=0x00; REL_Y=0x01; REL_WHEEL=0x08
+BTN_LEFT=0x110; BTN_RIGHT=0x111
+KEY_LEFTSHIFT=0x2a; KEY_LEFTCTRL=0x1d; KEY_LEFTALT=0x38; KEY_LEFTMETA=0x7d
+KEY_NUMLOCK=0x45
+KEY_KP=dict(zip(range(0x52,0x5c), '0123456789'))  # KEY_KP0..9
+KEY_KPDOT=0x53; KEY_KPENTER=0x60; KEY_KPMINUS=0x4a
+KEY_KPPLUS=0x4e; KEY_KPSLASH=0x62; KEY_KPASTERISK=0x37
+# uinput ioctl
+UI_SET_EVBIT=0x40045564; UI_SET_KEYBIT=0x40045565; UI_SET_RELBIT=0x40045566
+UI_DEV_CREATE=0x5501; UI_DEV_DESTROY=0x5502
+
+
+class timeval(ctypes.Structure):
+  _fields_=[('tv_sec', ctypes.c_long), ('tv_usec', ctypes.c_long)]
+
+
+class input_event(ctypes.Structure):
+  _fields_=[('time', timeval), ('type', ctypes.c_ushort),
+            ('code', ctypes.c_ushort), ('value', ctypes.c_int)]
+
+
+class input_id(ctypes.Structure):
+  _fields_=[('bustype', ctypes.c_ushort), ('vendor', ctypes.c_ushort),
+            ('product', ctypes.c_ushort), ('version', ctypes.c_ushort)]
+
+
+class uinput_user_dev(ctypes.Structure):
+  _fields_=[('name', ctypes.c_char * 80), ('id', input_id),
+            ('ff_effects_max', ctypes.c_uint32),
+            ('absmax', ctypes.c_int32 * 64), ('absmin', ctypes.c_int32 * 64),
+            ('absfuzz', ctypes.c_int32 * 64), ('absflat', ctypes.c_int32 * 64)]
+
+
+def _ioctl(fd, request, arg=0):
+  rc = ctypes.set_errno(0)
+  libc = ctypes.CDLL(None, use_errno=True)
+  return libc.ioctl(fd, request, arg)
+
+
 
 anzhuang_sh='''#!/bin/bash
 mkdir -p /usr/share/ok-mousekey
@@ -267,6 +313,176 @@ class EvdevBackend(Backend):
         dispatch(token, event.value == 1)
 
 
+class CtypesEvdevBackend(Backend):
+  #纯 ctypes 后端：只依赖标准库，直接读写 /dev/input 与 /dev/uinput，不碰 X
+  KP_TOKEN = None
+
+  def __init__(self, device_path=None):
+    self.EVENT_SIZE = ctypes.sizeof(input_event)
+    self.device_path = device_path or self._find_device()
+    if not self.device_path:
+      raise RuntimeError('未找到带数字小键盘的输入设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
+    self.fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
+    self._grabbed = False
+    self._mouse_fd = None
+    self._kbd_fd = None
+    self._init_kp_map()
+
+  def _init_kp_map(self):
+    self.KP_TOKEN = {code: ch for code, ch in KEY_KP.items()}
+    self.KP_TOKEN.update({
+      KEY_KPDOT:'.', KEY_KPENTER:'enter', KEY_KPMINUS:'-',
+      KEY_KPPLUS:'+', KEY_KPSLASH:'/', KEY_KPASTERISK:'*',
+      KEY_NUMLOCK:'Key.num_lock',
+    })
+    self.MOD_CODE = {
+      'alt': KEY_LEFTALT, 'ctrl': KEY_LEFTCTRL,
+      'shift': KEY_LEFTSHIFT, 'cmd': KEY_LEFTMETA,
+    }
+
+  @staticmethod
+  def _ioc(direction, dev_type, nr, size):
+    return (direction << 30) | (size << 16) | (dev_type << 8) | nr
+
+  @classmethod
+  def _has_keypad(cls, path):
+    EVIOCGRAB_DUMMY = None
+    try:
+      fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+      return False
+    try:
+      # EVIOCGBIT(EV_KEY, 256 字节的位图)
+      req = cls._ioc(2, ord('E'), 0x20 + EV_KEY, 256)
+      buf = (ctypes.c_ubyte * 256)()
+      libc = ctypes.CDLL(None, use_errno=True)
+      if libc.ioctl(fd, req, buf) < 0:
+        return False
+      return bool(buf[0x52 >> 3] & (1 << (0x52 & 7))) and \
+             bool(buf[0x5b >> 3] & (1 << (0x5b & 7)))
+    finally:
+      os.close(fd)
+
+  @classmethod
+  def _find_device(cls):
+    for path in sorted(glob.glob('/dev/input/by-id/*')):
+      real = os.path.realpath(path)
+      if cls._has_keypad(real):
+        return real
+    for path in sorted(glob.glob('/dev/input/event*')):
+      if cls._has_keypad(path):
+        return path
+    return None
+
+  def set_grab(self, grab):
+    if grab == self._grabbed:
+      return
+    EVIOCGRAB = self._ioc(1, ord('E'), 0x90, 4)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.ioctl(self.fd, EVIOCGRAB, ctypes.c_int(1 if grab else 0)) != 0:
+      err = ctypes.get_errno()
+      raise OSError(err, 'EVIOCGRAB 失败: %s' % os.strerror(err))
+    self._grabbed = grab
+
+  def _create_uinput(self, name, key_bits, rel_bits):
+    fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
+    libc = ctypes.CDLL(None, use_errno=True)
+    for bit in [EV_KEY, EV_REL]:
+      if libc.ioctl(fd, UI_SET_EVBIT, bit) != 0:
+        raise OSError(ctypes.get_errno(), 'UI_SET_EVBIT 失败')
+    for bit in key_bits:
+      if libc.ioctl(fd, UI_SET_KEYBIT, bit) != 0:
+        raise OSError(ctypes.get_errno(), 'UI_SET_KEYBIT 失败')
+    for bit in rel_bits:
+      if libc.ioctl(fd, UI_SET_RELBIT, bit) != 0:
+        raise OSError(ctypes.get_errno(), 'UI_SET_RELBIT 失败')
+    setup = uinput_user_dev()
+    setup.name = name.encode()
+    setup.id = input_id(0x03, 0x1234, 0x5678, 1)
+    os.write(fd, setup)
+    if libc.ioctl(fd, UI_DEV_CREATE) != 0:
+      raise OSError(ctypes.get_errno(), 'UI_DEV_CREATE 失败')
+    time.sleep(0.1)
+    return fd
+
+  def _open_devices(self):
+    if self._mouse_fd is None:
+      self._mouse_fd = self._create_uinput(
+        'mousekey-mouse', [BTN_LEFT, BTN_RIGHT], [REL_X, REL_Y, REL_WHEEL])
+    if self._kbd_fd is None:
+      self._kbd_fd = self._create_uinput(
+        'mousekey-kbd', list(self.MOD_CODE.values()), [])
+
+  def _emit(self, fd, ev_type, code, value):
+    ev = input_event()
+    ev.type = ev_type; ev.code = code; ev.value = value
+    os.write(fd, ev)
+    syn = input_event()
+    syn.type = EV_SYN; syn.code = SYN_REPORT
+    os.write(fd, syn)
+
+  def move(self, x, y):
+    self._open_devices()
+    self._emit_rel(self._mouse_fd, REL_X, int(x))
+    self._emit_rel(self._mouse_fd, REL_Y, int(y))
+
+  def _emit_rel(self, fd, code, value):
+    ev = input_event(); ev.type = EV_REL; ev.code = code; ev.value = value
+    os.write(fd, ev)
+    syn = input_event(); syn.type = EV_SYN; syn.code = SYN_REPORT
+    os.write(fd, syn)
+
+  def click(self, button, count):
+    self._open_devices()
+    code = BTN_LEFT if button == 'left' else BTN_RIGHT
+    for _ in range(count):
+      self._emit(self._mouse_fd, EV_KEY, code, 1)
+      self._emit(self._mouse_fd, EV_KEY, code, 0)
+
+  def scroll(self, dy):
+    self._open_devices()
+    self._emit_rel(self._mouse_fd, REL_WHEEL, 1 if dy > 0 else -1)
+
+  def mouse_press(self, button):
+    self._open_devices()
+    code = BTN_LEFT if button == 'left' else BTN_RIGHT
+    self._emit(self._mouse_fd, EV_KEY, code, 1)
+
+  def mouse_release(self, button):
+    self._open_devices()
+    code = BTN_LEFT if button == 'left' else BTN_RIGHT
+    self._emit(self._mouse_fd, EV_KEY, code, 0)
+
+  def key_press(self, name):
+    self._open_devices()
+    self._emit(self._kbd_fd, EV_KEY, self.MOD_CODE[name], 1)
+
+  def key_release(self, name):
+    self._open_devices()
+    self._emit(self._kbd_fd, EV_KEY, self.MOD_CODE[name], 0)
+
+  def listen(self, dispatch):
+    #阻塞读取，每次按 input_event 大小取一条
+    os.set_blocking(self.fd, True)
+    while True:
+      data = b''
+      while len(data) < self.EVENT_SIZE:
+        chunk = os.read(self.fd, self.EVENT_SIZE - len(data))
+        if not chunk:
+          break
+        data += chunk
+      if len(data) < self.EVENT_SIZE:
+        continue
+      ev = input_event.from_buffer_copy(data)
+      if ev.type != EV_KEY:
+        continue
+      token = self.KP_TOKEN.get(ev.code)
+      if token is None:
+        token = 'Key.code%d' % ev.code
+      if ev.value in (1, 0):
+        dispatch(token, ev.value == 1)
+
+
 class Controller:
   #业务控制器：模式、修饰键、加速，全部只依赖后端接口
   def __init__(self, backend):
@@ -297,7 +513,7 @@ class Controller:
       self._apply_grab()
 
   def _apply_grab(self):
-    if isinstance(self.backend, EvdevBackend):
+    if isinstance(self.backend, (EvdevBackend, CtypesEvdevBackend)):
       self.backend.set_grab(self.mode == 1)
     if isinstance(self.backend, PynputBackend):
       self.backend._mode = self.mode
@@ -417,13 +633,17 @@ def choose_backend(argv):
     elif have_module('evdev'):
       backend_name = 'evdev'
     else:
-      raise RuntimeError('未找到可用后端：请安装 pynput 或 python-evdev')
+      backend_name = 'ctypes'  #零依赖兜底，只需要内核设备权限
 
   if backend_name == 'pynput':
     return PynputBackend()
   if backend_name == 'evdev':
-    return EvdevBackend(device_path)
-  raise RuntimeError('未知后端：%s（可选 pynput / evdev）' % backend_name)
+    if have_module('evdev'):
+      return EvdevBackend(device_path)
+    return CtypesEvdevBackend(device_path)
+  if backend_name == 'ctypes':
+    return CtypesEvdevBackend(device_path)
+  raise RuntimeError('未知后端：%s（可选 pynput / evdev / ctypes）' % backend_name)
 
 
 #启动
