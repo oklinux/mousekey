@@ -873,13 +873,13 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %s/mousekey.py remote
+ExecStart=/usr/bin/mousekey remote
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=multi-user.target
-''' % INSTALL_DIR
+'''
 
 SYSV_SCRIPT = '''#!/bin/bash
 ### BEGIN INIT INFO
@@ -890,8 +890,8 @@ SYSV_SCRIPT = '''#!/bin/bash
 # Default-Stop:      0 1 6
 # Short-Description: OK Mouse Remote
 ### END INIT INFO
-DAEMON=/usr/bin/python3
-ARGS="%s/mousekey.py remote"
+DAEMON=/usr/bin/mousekey
+ARGS="remote"
 PIDFILE=/var/run/mouseremote.pid
 case "$1" in
   start) echo "Starting mouseremote"
@@ -904,7 +904,7 @@ case "$1" in
   *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
 esac
 exit 0
-''' % INSTALL_DIR
+'''
 
 
 def sh(cmd):
@@ -929,11 +929,15 @@ def open_firewall():
 
 
 def install_all():
-  #清理旧版桌面自启残留
-  sh('rm -f /usr/share/autostart/mousekey.desktop /usr/bin/mousekey')
+  #清理旧版桌面自启残留（/usr/bin/mousekey 是命令入口，下面重建）
+  sh('rm -f /usr/share/autostart/mousekey.desktop')
   # 远程部分：单文件复制 + 服务
   sh('mkdir -p %s' % INSTALL_DIR)
   sh('cp %s %s/mousekey.py' % (os.path.abspath(__file__), INSTALL_DIR))
+  # 命令入口 wrapper，透传所有子命令
+  sh("printf '#!/bin/bash\\nexec /usr/bin/python3 %s/mousekey.py \"$@\"\\n' > /usr/bin/mousekey"
+     % INSTALL_DIR)
+  sh('chmod 755 /usr/bin/mousekey')
   open_firewall()
   if have('systemctl') and os.path.isdir('/run/systemd/system'):
     with open('/etc/systemd/system/mouseremote.service', 'w') as f:
