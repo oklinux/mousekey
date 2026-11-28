@@ -209,6 +209,43 @@ gen_slack_desc() {
 	} >"$out"
 }
 
+# 安全检查：包内若含系统组件或重要库，判定该包不可用
+# 规则：顶层系统目录、核心 C 库/动态链接器、init/systemd、包管理器、内核模块等
+check_system_components() {
+	root=$1
+	hits=""
+
+	for p in bin sbin lib lib64 boot sys proc dev; do
+		if [ -e "$root/$p" ]; then
+			hits="$hits $p/"
+		fi
+	done
+
+	while IFS= read -r f; do
+		rel=${f#"$root/"}
+		case "$rel" in
+		lib/modules/*|lib64/modules/*|usr/lib/modules/*)
+			hits="$hits $rel" ;;
+		*/libc.so*|*/libc-*.so*|*/ld-*.so*|*/ld-linux*|*/libpthread*|*/libdl.so*|\
+		*/librt.so*|*/libm.so*|*/libcrypt.so*|*/libsystemd*|*/libselinux.so*|\
+		*/libgcc_s.so*|*/libstdc++.so*|*/libresolv.so*|*/libnss_files*|*/libnss_dns*)
+			hits="$hits $rel" ;;
+		bin/bash|bin/sh|sbin/init|usr/bin/bash|usr/bin/sh|usr/sbin/init|\
+		usr/bin/systemd|bin/systemd|usr/bin/dpkg|usr/bin/apt|usr/bin/apt-*|\
+		usr/bin/dpkg-*|usr/bin/installpkg|sbin/installpkg)
+			hits="$hits $rel" ;;
+		esac
+	done < <(find "$root" -type f -o -type l)
+
+	if [ -n "$hits" ]; then
+		echo "安全检查失败：包含系统组件或重要库，该包不可用。命中项：" >&2
+		for h in $hits; do
+			echo "  $h" >&2
+		done
+		return 1
+	fi
+}
+
 # 核心转换：在临时目录中完成 deb 解包、布局重建、txz 打包
 build_slack_pkg() {
 	work=$1
@@ -226,6 +263,9 @@ build_slack_pkg() {
 	mkdir ctrl root
 	extract_tar "$ct" ctrl || return 1
 	extract_tar "$dt" root || return 1
+
+	# 安全检查：含系统组件或重要库直接判失败，不打包不安装
+	check_system_components root || return 1
 
 	meta=ctrl/control
 	if [ ! -f "$meta" ]; then
@@ -284,6 +324,7 @@ build_slack_pkg() {
 
 	echo "$work/$outname"
 	[ -n "$deps" ] && echo "注意：该包声明依赖 $deps，本工具不做依赖求解，请先装好依赖。" >&2
+	return 0
 }
 
 installdeb() {
