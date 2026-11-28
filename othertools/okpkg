@@ -1,182 +1,360 @@
 #!/bin/bash
+# okpkg - 在 Slackware 上安装 deb 包
+# 思路：deb 解包 -> 按 Slackware 布局重打成 txz -> installpkg/upgradepkg
+# 用法：
+#   okpkg <包名.deb>      转换并安装单个 deb
+#   okpkg xzdeb [参数]    爬 apt 仓库索引（沿用原逻辑，生成 .down 脚本）
 
-if [ -f /etc/okpkg.conf ];then
-. /etc/okpkg.conf
-else
-sed -E '1,/\/build\/data/d' $0>/etc/okpkg.conf
+if [ -f /etc/okpkg.conf ]; then
+	. /etc/okpkg.conf
+elif [ "$(id -u)" = 0 ]; then
+	sed -E '1,/\/build\/data/d' "$0" >/etc/okpkg.conf
 fi
 
+#============================ 仓库抓取（原逻辑） ============================
+
 xzdeb() {
-dq=$(pwd)
-debmc=""
-mkdir -p /var/okpkg/.look
-cd /var/okpkg/.look
-sd=/dev/shm/okapps-list.look
-[ ! -f $sd ]&&rm ./*Packages ./*.deb -rf
-echo "sleep 85533;rm $sd">$sd;sh $sd &
-echo "$JX"|while read ja jb jc jd je;do
-if [ ! -z "$jc" -a ! -z "$jd" ] ;then
-xzdeb1 "$jb/dists/$jc/$jd/binary-i386/Packages-$je"
-xzdeb1 "$jb/dists/$jc/$jd/binary-amd64/Packages-$je"
-xzdeb1 "$jb/dists/$jc/$jd/binary-mips64le/Packages-$je"
-xzdeb1 "$jb/dists/$jc/$jd/binary-loong64/Packages-$je"
-fi;done
-for i in $XZAPP ;do
-xzdeb1 $i
-done
-for c in *.down ;do
-case "$c" in
-*_*)
-b=$(echo "$c"|sed -e 's/_.*_//g')
-b=$(echo "$b"|sed -e 's/_.*.\.deb//g')
-mv "$c" "$b" ;;
-esac
-done
-down=1
-for c in "$1"*.down ;do
-if [ -f "$c" ];then
-echo "$c ?"
-read u
-if [ "$u" == "y" ];then
-sh "$c"
-c=$(echo "$c"|sed -e 's/\.down//g'
-installdeb "$c"
-fi;fi;done
-cd "$dq"
+	dq=$(pwd)
+	debmc=""
+	mkdir -p /var/okpkg/.look
+	cd /var/okpkg/.look || exit 1
+	sd=/dev/shm/okapps-list.look
+	if [ ! -f "$sd" ]; then
+		rm -f ./*Packages ./*.deb
+	fi
+	echo "sleep 85533;rm $sd" >"$sd"
+	sh "$sd" &
+	echo "$JX" | while read -r ja jb jc jd je; do
+		if [ -n "$jc" ] && [ -n "$jd" ]; then
+			xzdeb1 "$jb/dists/$jc/$jd/binary-i386/Packages-$je"
+			xzdeb1 "$jb/dists/$jc/$jd/binary-amd64/Packages-$je"
+			xzdeb1 "$jb/dists/$jc/$jd/binary-mips64le/Packages-$je"
+			xzdeb1 "$jb/dists/$jc/$jd/binary-loong64/Packages-$je"
+		fi
+	done
+	for i in $XZAPP; do
+		xzdeb1 "$i"
+	done
+	for c in *.down; do
+		case "$c" in
+		*_*)
+			b=$(echo "$c" | sed -e 's/_.*_//g')
+			b=$(echo "$b" | sed -e 's/_.*.\.deb//g')
+			mv "$c" "$b"
+			;;
+		esac
+	done
+	down=1
+	for c in "$1"*.down; do
+		if [ -f "$c" ]; then
+			echo "$c ?"
+			read -r u
+			if [ "$u" == "y" ]; then
+				sh "$c"
+				c=$(echo "$c" | sed -e 's/\.down//g')
+				installdeb "$c"
+			fi
+		fi
+	done
+	cd "$dq" || exit 1
 }
 
-
 deblook() {
-if [ ! -f "/var/okpkg/.look/look.list" ]; then
-ls /var/okpkg/.look/ |sed -e 's/\.look//g'>>"/var/okpkg/.look/look.list"
-rm /var/okpkg/.look/*.look;fi
-sed -i 's/\./-/g' "/var/okpkg/.look/look.list"
-l=$(basename "$1"|sed -e 's/\./-/g')
-lo=$(sed -n "/^$l/p" "/var/okpkg/.look/look.list")
-[ -z "$lo"  ]&&echo "$l">>"/var/okpkg/.look/look.list"
-[ ! -z "$lo" ] &&echo 1
+	if [ ! -f "/var/okpkg/.look/look.list" ]; then
+		ls /var/okpkg/.look/ | sed -e 's/\.look//g' >>"/var/okpkg/.look/look.list"
+		rm -f /var/okpkg/.look/*.look
+	fi
+	sed -i 's/\./-/g' "/var/okpkg/.look/look.list"
+	l=$(basename "$1" | sed -e 's/\./-/g')
+	lo=$(sed -n "/^$l/p" "/var/okpkg/.look/look.list")
+	[ -z "$lo" ] && echo "$l" >>"/var/okpkg/.look/look.list"
+	[ -n "$lo" ] && echo 1
 }
 
 xzdeb1() {
-case $1 in
-*--nodown--*)
-url=$(echo "$1"|sed -e 's:--nodown--.*::g')
-nodown=$(echo "$1"|sed -e 's/.*--nodown--//g')
-nodown="$(echo "$nodown"|sed -e 's:/: :g')"
-xzdeb1 "$url"
-nodown="";;
-dir-*|*-/-)
-preurl=$(echo "$1"|sed -e 's/dir-http/http/g')
-rrl=$(echo "$preurl"|sed -e 's:-/-.*:/:g')
-for name in [a-z] [0-9] lib[a-z] ;do
-kkdeblb=$(curl "$url"|sed -n ":$name/\":p"|\
-sed -e 's/.*href="//g' |\
-sed -e 's/\".*//g' |\
-sed -e 's/<.*//g' )
-for ci in $kkdeblb;do
-xzdeb1 $ib$ci-/-$ib
-done
-done ;;
-*-/-*)
-ia=$(echo $1|sed -e 's:.*-/-::g')
-ib=$(echo $1|sed -e 's:-/-.*:/:g')
-kkdeblb=$(curl $ib|sed -n "/$ia/p"|\
-sed -e 's/.*href="//g' |\
-sed -e 's/\".*//g' |\
-sed -e 's/<.*//g' )
-for ci in $kkdeblb;do
-xzdeb1 $ib$ci
-done ;;
-*/|deb-*)
-url=$(echo "$1"|sed -e 's/deb-http/http/g')
-deblb=$(curl "$url"|sed -n "/\.deb\"/p")
-deblb=$(echo "$deblb"|sed -e 's/deb".*/deb/g')
-deblb=$(echo "$deblb"|sed -e "s/.*href=\"//g")
-deblb=$(echo "$deblb"|sed -e "s/.*\"http/http/g")
-ia=""
-ic=$1
-xzdeb1 deb;;
-*/dists*)
-ia=$(echo $1|sed -e 's:.*Packages-::g')
-ib=$(echo $1|sed -e 's:Packages-.*:Packages:g')
-ic=$(echo $1|sed -e 's:/dists/.*:/:g')
-id=$(echo "$ib"|sed -e 's:[/|\:]:-:g')
-[ ! -f "$id" ] && curl "$ib" > "$id" 2>/dev/null
-for deblb in $(cat "$id"|sed -n "/Filename:/p"|\
-sed -e "s/Filename://g") ;do
-case $deblb in
-*/$ia*)xzdeb1 deb ;;
-esac
-done;;
-deb)
-echo $deblb >>$ML/.DEB.LIST
-cd /var/okpkg/.look
-for d in $deblb ;do
-case "$d" in
-*_ppc*|*_armhf*);;
-http*)c=$(basename $d)
-if [ -z "$(deblook "$c")" ] ;then
-echo "[ ! -f \"$c\" ] && wget -c -N \"$d\" && $0 $c">$c.down ;fi;;
-*)c=$(basename $d)
-for i in $nodown;do
-case "$c" in
-$i*)deblook "$c" ;;
-esac
-done
-if [ -z "$(deblook "$c")" ] ;then
-echo "[ ! -f \"$c\" ] && wget -c -N \"$ic$d\" && $0 $c">$c.down  ;fi;;
-esac
-done
-;;
-esac
-
+	case $1 in
+	*--nodown--*)
+		url=$(echo "$1" | sed -e 's:--nodown--.*::g')
+		nodown=$(echo "$1" | sed -e 's/.*--nodown--//g')
+		nodown="$(echo "$nodown" | sed -e 's:/: :g')"
+		xzdeb1 "$url"
+		nodown=""
+		;;
+	dir-*|*-/-)
+		preurl=$(echo "$1" | sed -e 's/dir-http/http/g')
+		rrl=$(echo "$preurl" | sed -e 's:-/-.*:/:g')
+		for name in [a-z] [0-9] lib[a-z]; do
+			kkdeblb=$(curl "$preurl" | sed -n ":$name/\":p" |
+				sed -e 's/.*href="//g' |
+				sed -e 's/".*//g' |
+				sed -e 's/<.*//g')
+			for ci in $kkdeblb; do
+				xzdeb1 "$rrl$ci-/-$rrl"
+			done
+		done
+		;;
+	*-/-*)
+		ia=$(echo "$1" | sed -e 's:.*-/-::g')
+		ib=$(echo "$1" | sed -e 's:-/-.*:/:g')
+		kkdeblb=$(curl "$ib" | sed -n "/$ia/p" |
+			sed -e 's/.*href="//g' |
+			sed -e 's/".*//g' |
+			sed -e 's/<.*//g')
+		for ci in $kkdeblb; do
+			xzdeb1 "$ib$ci"
+		done
+		;;
+	*/|deb-*)
+		url=$(echo "$1" | sed -e 's/deb-http/http/g')
+		deblb=$(curl "$url" | sed -n "/\.deb\"/p")
+		deblb=$(echo "$deblb" | sed -e 's/deb".*/deb/g')
+		deblb=$(echo "$deblb" | sed -e "s/.*href=\"//g")
+		deblb=$(echo "$deblb" | sed -e "s/.*\"http/http/g")
+		ic=$url
+		xzdeb1 deb
+		;;
+	*/dists*)
+		ia=$(echo "$1" | sed -e 's:.*Packages-::g')
+		ib=$(echo "$1" | sed -e 's:Packages-.*:Packages:g')
+		ic=$(echo "$1" | sed -e 's:/dists/.*:/:g')
+		id=$(echo "$ib" | sed -e 's:[/|\:]:-:g')
+		[ ! -f "$id" ] && curl "$ib" >"$id" 2>/dev/null
+		for deblb in $(cat "$id" | sed -n "/Filename:/p" | sed -e "s/Filename://g"); do
+			case $deblb in
+			*/$ia*) xzdeb1 deb ;;
+			esac
+		done
+		;;
+	deb)
+		echo "$deblb" >>"$ML/.DEB.LIST"
+		cd /var/okpkg/.look || exit 1
+		for d in $deblb; do
+			case "$d" in
+			*_ppc*|*_armhf*) ;;
+			http*)
+				c=$(basename "$d")
+				if [ -z "$(deblook "$c")" ]; then
+					echo "[ ! -f \"$c\" ] && wget -c -N \"$d\" && $0 $c" >"$c.down"
+				fi
+				;;
+			*)
+				c=$(basename "$d")
+				for i in $nodown; do
+					case "$c" in
+					$i*) deblook "$c" ;;
+					esac
+				done
+				if [ -z "$(deblook "$c")" ]; then
+					echo "[ ! -f \"$c\" ] && wget -c -N \"$ic$d\" && $0 $c" >"$c.down"
+				fi
+				;;
+			esac
+		done
+		;;
+	esac
 }
 
-pack( ) {
-tee <TXT
-# HOW TO EDIT THIS FILE:
-# The "handy ruler" below makes it easier to edit a package description. Line
-# up the first '|' above the ':' following the base package name, and the '|'
-# on the right side marks the last column you can put a character in. You must
-# make exactly 11 lines for the formatting to be correct. It's also
-# customary to leave one space after the ':'.
+#============================ deb -> Slackware 包 ============================
 
-              |-----handy-ruler------------------------------------------------------|
-TXT
+# 取 control 字段：meta_get <字段> <control文件>
+meta_get() {
+	sed -n "s/^$2: //p" "$1" | head -1 | sed 's/[[:space:]]*$//'
 }
 
-arch() {
-case $1 in
-*loongarch64*|*Loong64*)
-mkdir control
-xz -d data.tar.xz
-xz -d control.tar.xz
-cd control
-tar xvf ../control.tar
-cd ../build
-tar xvf ../data.tar
-mkdir install
-cd install
-pack>slack-desc
-pkg=$(sed -n '/Package:/p' ../../control/control|sed -e 's/Package://g')
-desc=$(sed -n '/Description:/,99p'  ../../control/control|sed -e 's/Description://g'|sed -e "s/^/$pkg:/g")
-echo "$desc">>slack-desc
-[ -f ../../control ]&&cp ../../control/post doinst.sh
-cd..
-tar cvf ../$pkg.tar *
-xz -c ../$pkg.tar
-
-;;
-esac
+# deb 架构名 -> Slackware 架构名
+map_arch() {
+	case "$1" in
+	amd64) echo x86_64 ;;
+	i386|i486|i586|i686) echo i586 ;;
+	arm64) echo aarch64 ;;
+	armel|armhf) echo arm ;;
+	loongarch64|loong64) echo loong64 ;;
+	mips64el) echo mips64el ;;
+	all) echo noarch ;;
+	*) echo "$1" ;;
+	esac
 }
 
+# 按压缩后缀解 tar 包：extract_tar <tarball> <目标目录>
+extract_tar() {
+	case "$1" in
+	*.tar.xz|*.txz) tar -xJf "$1" -C "$2" ;;
+	*.tar.gz|*.tgz) tar -xzf "$1" -C "$2" ;;
+	*.tar.zst|*.tar.zstd) tar --zstd -xf "$1" -C "$2" ;;
+	*.tar) tar -xf "$1" -C "$2" ;;
+	*)
+		echo "不支持的压缩格式：$1（需要支持 zstd 的 tar）" >&2
+		return 1
+		;;
+	esac
+}
+
+# 生成标准 slack-desc：gen_slack_desc <包名> <描述> <输出文件>
+gen_slack_desc() {
+	pn=$1
+	desc=$2
+	out=$3
+	ruler="           |-----handy-ruler------------------------------------------------------|"
+	{
+		echo "$ruler"
+		echo "$pn:"
+		echo "$pn: Package: $pn"
+		echo "$pn:"
+		if [ -n "$desc" ]; then
+			echo "$desc" | fold -s -w 70 | sed "s/^/$pn: /"
+		else
+			echo "$pn: (no description)"
+		fi
+		echo "$pn:"
+	} >"$out"
+}
+
+# 核心转换：在临时目录中完成 deb 解包、布局重建、txz 打包
+build_slack_pkg() {
+	work=$1
+	cd "$work" || return 1
+
+	# 1. ar 解出 debian-binary / control.tar.* / data.tar.*
+	ct=$(ls control.tar.* 2>/dev/null | head -1)
+	dt=$(ls data.tar.* 2>/dev/null | head -1)
+	if [ -z "$ct" ] || [ -z "$dt" ]; then
+		echo "无法识别的 deb 结构（缺少 control/data tar）" >&2
+		return 1
+	fi
+
+	rm -rf ctrl root
+	mkdir ctrl root
+	extract_tar "$ct" ctrl || return 1
+	extract_tar "$dt" root || return 1
+
+	meta=ctrl/control
+	if [ ! -f "$meta" ]; then
+		echo "control 文件缺失" >&2
+		return 1
+	fi
+
+	pkg=$(meta_get "$meta" Package)
+	ver=$(meta_get "$meta" Version)
+	darch=$(meta_get "$meta" Architecture)
+	desc=$(meta_get "$meta" Description)
+	deps=$(meta_get "$meta" Depends)
+
+	# 版本号清洗：去 epoch、把不能进包名的字符替换掉
+	clean_ver=$(echo "$ver" | sed -e 's/^[0-9]*://' -e 's/-/_/g' -e 's/:/_/g')
+	sarch=$(map_arch "$darch")
+	outname="${pkg}-${clean_ver}-${sarch}-1.txz"
+
+	# 2. conffiles 改 .new，避免升级时覆盖用户配置
+	if [ -f ctrl/conffiles ]; then
+		while read -r cf; do
+			[ -z "$cf" ] && continue
+			cfpath="root/$cf"
+			if [ -f "$cfpath" ]; then
+				mv "$cfpath" "$cfpath.new"
+			fi
+		done <ctrl/conffiles
+	fi
+
+	# 3. install/ 元数据
+	mkdir -p root/install
+	gen_slack_desc "$pkg" "$desc" root/install/slack-desc
+
+	# postinst -> doinst.sh；preinst 放最前面尽力执行；其余脚本仅留存
+	: >root/install/doinst.sh
+	echo "#!/bin/sh" >root/install/doinst.sh
+	if [ -f ctrl/preinst ]; then
+		echo "# 以下为 deb preinst，Slackware 无对应阶段，仅在 doinst 中尽力执行" >>root/install/doinst.sh
+		sed -n '1,$p' ctrl/preinst >>root/install/doinst.sh
+		echo >>root/install/doinst.sh
+	fi
+	if [ -f ctrl/postinst ]; then
+		sed -n '1,$p' ctrl/postinst >>root/install/doinst.sh
+	fi
+	chmod 755 root/install/doinst.sh
+	for s in prerm postrm; do
+		[ -f "ctrl/$s" ] && cp "ctrl/$s" "root/install/$pkg.$s"
+	done
+
+	# 4. 打包：优先 makepkg，没有就用 tar+xz
+	if command -v makepkg >/dev/null 2>&1; then
+		( cd root && makepkg -l y -c y "$work/$outname" ) || return 1
+	else
+		tar -C root -cJf "$work/$outname" . || return 1
+	fi
+
+	echo "$work/$outname"
+	[ -n "$deps" ] && echo "注意：该包声明依赖 $deps，本工具不做依赖求解，请先装好依赖。" >&2
+}
 
 installdeb() {
-mkdir /tmp/okpkg/build
-file=$(basename $1)
-cp $1 /tmp/okpkg
-cd /tmp/okpkg
-ar -x $file
+	src=$1
+	if [ ! -f "$src" ]; then
+		echo "文件不存在：$src" >&2
+		return 1
+	fi
+	if ! command -v ar >/dev/null 2>&1; then
+		echo "缺少 ar（binutils），无法解 deb" >&2
+		return 1
+	fi
 
+	work=$(mktemp -d /tmp/okpkg.XXXXXX)
+	cp "$src" "$work/"
+	(
+		cd "$work" && ar -x "$(basename "$src")"
+	) || { echo "ar 解包失败" >&2; rm -rf "$work"; return 1; }
 
+	txz=$(build_slack_pkg "$work") || { rm -rf "$work"; return 1; }
+	echo "已生成 Slackware 包：$txz"
 
+	if [ "$(id -u)" != 0 ]; then
+		echo "非 root，无法自动安装；请用 root 执行 installpkg/upgradepkg。" >&2
+		# 包留在 /tmp 之外不便，移到当前目录
+		mv "$txz" ./ && rm -rf "$work"
+		return 1
+	fi
+
+	if command -v upgradepkg >/dev/null 2>&1; then
+		upgradepkg --install-new "$txz"
+	elif command -v installpkg >/dev/null 2>&1; then
+		installpkg "$txz"
+	else
+		echo "找不到 installpkg/upgradepkg，这不是 Slackware 系统？" >&2
+		rm -rf "$work"
+		return 1
+	fi
+	rm -rf "$work"
+}
+
+#============================ 入口 ============================
+
+usage() {
+	echo "用法："
+	echo "  okpkg <文件.deb>   转换并安装 deb"
+	echo "  okpkg xzdeb        爬 apt 仓库索引"
+}
+
+if [ -z "$1" ]; then
+	usage
+	exit 1
+fi
+
+case "$1" in
+xzdeb)
+	shift
+	xzdeb "$@"
+	;;
+*.deb)
+	installdeb "$1"
+	;;
+-h|--help)
+	usage
+	;;
+*)
+	if [ -f "$1" ]; then
+		installdeb "$1"
+	else
+		usage
+		exit 1
+	fi
+	;;
+esac
