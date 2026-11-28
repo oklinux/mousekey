@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #coding: utf-8
 sshuoming='''
-欧侃鼠标导航 0.2
+欧侃鼠标导航 0.3
 使用方法：
 一，安装
 在终端下执行python3 ./mousekey.py setup
@@ -10,6 +10,12 @@ sshuoming='''
 二，使用
 基本延续了Windows的鼠标键和KDE3、4时代的鼠标导航功能，但把/和*两个键设定为鼠标滚轮，给将来支持安卓应用做准备。除了右侧的数字小键盘区，主键盘区的数字键和相关符号键拥有同等作用。按Num Lock键一到两下进入鼠标控制状态，按任意一个非鼠标控制键即退出鼠标控制状态。注：小键盘在数字输入状态才能控制鼠标。
 0 按住左键、. 释放左键，可配合方向键拖拽；先按 Ctrl/Shift/Alt 再点鼠标键为带修饰键的点击；长按方向键会逐步加速。
+三，后端
+自动按会话环境选择输入后端，也可手动指定：
+  python3 ./mousekey.py --backend pynput          # X11，默认
+  python3 ./mousekey.py --backend evdev           # X11/Wayland 通用，需 python-evdev 与 input/uinput 权限
+  python3 ./mousekey.py --backend evdev --device /dev/input/event4
+  设备路径也可用环境变量 MOUSEKEY_DEVICE 指定。
 作者信息：
 作者：陈欧侃<sjchenkan@qq.com>
 语言：基于Python3加pynput模块开发
@@ -22,15 +28,6 @@ import os
 import sys
 import time
 import tempfile
-
-# 0 关闭 / 1 鼠标模式
-kaiguan=0
-# 当前按住的键盘修饰键（pynput Key 对象列表）
-held_modifiers=[]
-# 方向键加速状态
-last_move_key=''
-last_move_ts=0.0
-move_step=0
 
 anzhuang_sh='''#!/bin/bash
 mkdir -p /usr/share/ok-mousekey
@@ -50,78 +47,340 @@ desktop
 rm -f $0
 ''' % sys.argv[0]
 
+# 修饰键统一令牌
+MOD_TOKENS={
+  'Key.alt':'alt',
+  'Key.ctrl':'ctrl',
+  'Key.ctrl_l':'ctrl',
+  'Key.ctrl_r':'ctrl',
+  'Key.shift':'shift',
+  'Key.shift_l':'shift',
+  'Key.shift_r':'shift',
+  'Key.cmd':'cmd',
+  'Key.cmd_l':'cmd',
+  'Key.cmd_r':'cmd',
+}
 
-def release_modifiers():
-  #释放所有按住的修饰键，避免按键卡住
-  global held_modifiers
-  if not held_modifiers:
-    return
-  from pynput.keyboard import Key,Controller
-  ctl=Controller()
-  for k in held_modifiers:
-    ctl.release(k)
-  held_modifiers=[]
+#方向键基础位移向量
+MOVE_VECTORS={
+  '7':(-20,-25), '8':(0,-20), '9':(20,-25),
+  '4':(-20,0), '6':(30,0),
+  '1':(-30,35), '2':(0,15), '3':(30,20),
+}
 
 
-def kaiguanjian(cs):
-  #鼠标导航开关与修饰键
-  global kaiguan
-  global jp
-  global held_modifiers
-  from pynput.keyboard import Key,Controller
-  jp = Controller()
-  aj = Key
+class Backend:
+  #后端统一接口：鼠标动作、修饰键动作、事件监听
+  def move(self, x, y): raise NotImplementedError
+  def click(self, button, count): raise NotImplementedError
+  def scroll(self, dy): raise NotImplementedError
+  def mouse_press(self, button): raise NotImplementedError
+  def mouse_release(self, button): raise NotImplementedError
+  def key_press(self, name): raise NotImplementedError
+  def key_release(self, name): raise NotImplementedError
+  def listen(self, dispatch): raise NotImplementedError
 
-  # 鼠标模式下记录修饰键，不改变模式，供后续点击组合使用
-  if kaiguan == 1:
-    if cs in '.alt' and aj.alt not in held_modifiers:
-      jp.press(aj.alt); held_modifiers.append(aj.alt)
-    if cs in '.ctrl' and aj.ctrl not in held_modifiers:
-      jp.press(aj.ctrl); held_modifiers.append(aj.ctrl)
-    if cs in '.cmd' and aj.cmd not in held_modifiers:
-      jp.press(aj.cmd); held_modifiers.append(aj.cmd)
-    if cs in '.shift' and aj.shift_r not in held_modifiers:
-      jp.press(aj.shift_r); held_modifiers.append(aj.shift_r)
 
-  if cs in 'Key.num_lock':
-    if kaiguan == 1:
-      kaiguan=0
-      release_modifiers()
+class PynputBackend(Backend):
+  #X11 后端：pynput 全局监听 + suppress 吞键
+  def __init__(self):
+    from pynput.mouse import Controller, Button
+    from pynput.keyboard import Controller as KController, Key
+    self.mouse = Controller()
+    self.kbd = KController()
+    self.Key = Key
+    self.Button = Button
+    self._mod_map = {
+      'alt': Key.alt, 'ctrl': Key.ctrl, 'cmd': Key.cmd, 'shift': Key.shift_r,
+    }
+
+  def move(self, x, y): self.mouse.move(x, y)
+  def click(self, button, count): self.mouse.click(button, count)
+  def scroll(self, dy): self.mouse.scroll(0, dy)
+  def mouse_press(self, button): self.mouse.press(button)
+  def mouse_release(self, button): self.mouse.release(button)
+  def key_press(self, name): self.kbd.press(self._mod_map[name])
+  def key_release(self, name): self.kbd.release(self._mod_map[name])
+
+  def _token(self, key):
+    #字符键返回字符本身，特殊键返回 'Key.xxx' 形式
+    if hasattr(key, 'char') and key.char is not None:
+      return key.char
+    return str(key)
+
+  def listen(self, dispatch):
+    from pynput.keyboard import Listener
+    def on_press(key): dispatch(self._token(key), True)
+    def make_release(mode_value):
+      def on_release(key):
+        if self._mode == mode_value:
+          return False
+      return on_release
+    #通过闭包共享当前模式，由控制器在切换时更新
+    self._mode = 0
+    while True:
+      self._mode = 0
+      with Listener(on_press=on_press, on_release=make_release(1)) as l1:
+        l1.join()
+      self._mode = 1
+      with Listener(on_press=on_press, on_release=make_release(0), suppress=True) as l2:
+        l2.join()
+
+
+class EvdevBackend(Backend):
+  #evdev 后端：X11/Wayland 通用，直接读 /dev/input 并用 uinput 注入
+  KP_MAP = None
+
+  def __init__(self, device_path=None):
+    import evdev
+    from evdev import ecodes
+    self.evdev = evdev
+    self.ecodes = ecodes
+    self.device_path = device_path or self._find_device()
+    if not self.device_path:
+      raise RuntimeError('未找到带数字小键盘的输入设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
+    self.dev = evdev.InputDevice(self.device_path)
+    self._grabbed = False
+    self._mouse = None
+    self._kbd = None
+    self._init_kp_map()
+
+  def _init_kp_map(self):
+    e = self.ecodes
+    self.KP_MAP = {
+      e.KEY_KP0:'0', e.KEY_KP1:'1', e.KEY_KP2:'2', e.KEY_KP3:'3',
+      e.KEY_KP4:'4', e.KEY_KP5:'5', e.KEY_KP6:'6', e.KEY_KP7:'7',
+      e.KEY_KP8:'8', e.KEY_KP9:'9', e.KEY_KPDOT:'.', e.KEY_KPENTER:'enter',
+      e.KEY_KPMINUS:'-', e.KEY_KPPLUS:'+', e.KEY_KPSLASH:'/',
+      e.KEY_KPASTERISK:'*', e.KEY_NUMLOCK:'Key.num_lock',
+    }
+    self.MOD_EV = {
+      'alt': e.KEY_LEFTALT, 'ctrl': e.KEY_LEFTCTRL,
+      'shift': e.KEY_LEFTSHIFT, 'cmd': e.KEY_LEFTMETA,
+    }
+
+  @classmethod
+  def _find_device(cls):
+    import glob
+    candidates = []
+    by_id = glob.glob('/dev/input/by-id/*')
+    for link in by_id:
+      real = os.path.realpath(link)
+      try:
+        d = cls._probe(real)
+        if d: candidates.append(real)
+      except Exception:
+        pass
+    if not candidates:
+      for path in glob.glob('/dev/input/event*'):
+        try:
+          if cls._probe(path): candidates.append(path)
+        except Exception:
+          pass
+    return candidates[0] if candidates else None
+
+  @staticmethod
+  def _probe(path):
+    import evdev
+    d = evdev.InputDevice(path)
+    caps = d.capabilities().get(evdev.ecodes.EV_KEY, [])
+    ok = evdev.ecodes.KEY_KP0 in caps and evdev.ecodes.KEY_KP9 in caps
+    d.close()
+    return ok
+
+  def _open_uinput(self):
+    evdev = self.evdev
+    e = self.ecodes
+    if self._mouse is None:
+      self._mouse = evdev.UInput({
+        e.EV_KEY: [e.BTN_LEFT, e.BTN_RIGHT],
+        e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL],
+      }, name='mousekey-mouse')
+    if self._kbd is None:
+      self._kbd = evdev.UInput({
+        e.EV_KEY: list(self.MOD_EV.values()),
+      }, name='mousekey-kbd')
+
+  def set_grab(self, grab):
+    #鼠标模式下独占设备吞键，普通模式释放
+    if grab == self._grabbed:
+      return
+    if grab:
+      self.dev.grab()
     else:
-      kaiguan=1
+      self.dev.ungrab()
+    self._grabbed = grab
 
-  return int(kaiguan)
+  def move(self, x, y):
+    self._open_uinput()
+    self._mouse.write(self.ecodes.EV_REL, self.ecodes.REL_X, int(x))
+    self._mouse.write(self.ecodes.EV_REL, self.ecodes.REL_Y, int(y))
+    self._mouse.syn()
+
+  def click(self, button, count):
+    e = self.ecodes
+    btn = e.BTN_LEFT if button == 'left' else e.BTN_RIGHT
+    for _ in range(count):
+      self.mouse_press(button)
+      self.mouse_release(button)
+
+  def scroll(self, dy):
+    self._open_uinput()
+    self._mouse.write(self.ecodes.EV_REL, self.ecodes.REL_WHEEL, 1 if dy > 0 else -1)
+    self._mouse.syn()
+
+  def mouse_press(self, button):
+    self._open_uinput()
+    e = self.ecodes
+    btn = e.BTN_LEFT if button == 'left' else e.BTN_RIGHT
+    self._mouse.write(e.EV_KEY, btn, 1)
+    self._mouse.syn()
+
+  def mouse_release(self, button):
+    self._open_uinput()
+    e = self.ecodes
+    btn = e.BTN_LEFT if button == 'left' else e.BTN_RIGHT
+    self._mouse.write(e.EV_KEY, btn, 0)
+    self._mouse.syn()
+
+  def key_press(self, name):
+    self._open_uinput()
+    self._kbd.write(self.ecodes.EV_KEY, self.MOD_EV[name], 1)
+    self._kbd.syn()
+
+  def key_release(self, name):
+    self._open_uinput()
+    self._kbd.write(self.ecodes.EV_KEY, self.MOD_EV[name], 0)
+    self._kbd.syn()
+
+  def listen(self, dispatch):
+    e = self.ecodes
+    for event in self.dev.read_loop():
+      if event.type != e.EV_KEY:
+        continue
+      token = self.KP_MAP.get(event.code)
+      if token is None:
+        #非小键盘按键也上报，业务层据此退出鼠标模式；普通键用 KEY 名令牌
+        names = self.evdev.events.keys.get(event.code, '')
+        token = str(names).replace('KEY_', 'Key.').lower() if names else 'Key.unknown'
+      if event.value in (1, 0):
+        dispatch(token, event.value == 1)
+
+
+class Controller:
+  #业务控制器：模式、修饰键、加速，全部只依赖后端接口
+  def __init__(self, backend):
+    self.backend = backend
+    self.mode = 0                 # 0 关闭 / 1 鼠标模式
+    self.held_modifiers = []
+    self.last_move_key = ''
+    self.last_move_ts = 0.0
+    self.move_step = 0
+
+  def release_modifiers(self):
+    for name in self.held_modifiers:
+      self.backend.key_release(name)
+    self.held_modifiers = []
+
+  def handle_special(self, token):
+    if token in MOD_TOKENS:
+      name = MOD_TOKENS[token]
+      if self.mode == 1 and name not in self.held_modifiers:
+        self.backend.key_press(name)
+        self.held_modifiers.append(name)
+    if token == 'Key.num_lock':
+      if self.mode == 1:
+        self.mode = 0
+        self.release_modifiers()
+      else:
+        self.mode = 1
+      self._apply_grab()
+
+  def _apply_grab(self):
+    if isinstance(self.backend, EvdevBackend):
+      self.backend.set_grab(self.mode == 1)
+    if isinstance(self.backend, PynputBackend):
+      self.backend._mode = self.mode
+
+  def accelerated_move(self, key):
+    now = time.time()
+    if key != self.last_move_key or now - self.last_move_ts > 0.4:
+      self.move_step = 1.0
+    else:
+      self.move_step = min(self.move_step * 1.25, 4.0)
+    self.last_move_key = key
+    self.last_move_ts = now
+    vx, vy = MOVE_VECTORS[key]
+    self.backend.move(int(vx * self.move_step), int(vy * self.move_step))
+
+  def modified_click(self, button, count):
+    self.backend.click(button, count)
+    self.release_modifiers()
+
+  def handle_key(self, token):
+    b = self.backend
+    if self.mode != 1:
+      return
+    if token in MOVE_VECTORS:
+      self.accelerated_move(token)
+    elif token == '5':
+      self.modified_click('left', 1)
+    elif token == '-':
+      self.modified_click('right', 1)
+    elif token == '+':
+      self.modified_click('left', 2)
+    elif token == '/':
+      b.scroll(20)
+    elif token == '*':
+      b.scroll(-30)
+    elif token == '0':
+      b.mouse_press('left')
+    elif token == '.':
+      b.mouse_release('left')
+      self.release_modifiers()
+    else:
+      self.mode = 0
+      self.release_modifiers()
+      self._apply_grab()
+
+  def dispatch(self, token, pressed):
+    if not pressed:
+      return
+    if token in MOD_TOKENS or token == 'Key.num_lock':
+      self.handle_special(token)
+    else:
+      self.handle_key(token)
+
 
 #为检查依赖做准备。。。
 def zhixingJB(JMJB):
   fd, JBWenjian = tempfile.mkstemp(suffix='.py', prefix='mousekey-check-', dir='/dev/shm')
   with os.fdopen(fd, 'w') as f:
     f.write(JMJB)
-  zhixingJG=os.system('python3 %s' % JBWenjian)
+  zhixingJG = os.system('python3 %s' % JBWenjian)
   os.unlink(JBWenjian)
   return zhixingJG
 
-#利用shell把本软件安装到系统中，并设置成随桌面启动。。。
+
 def anzhuang():
   for cs in sys.argv:
     if cs == 'setup':
-      az=open('setup.sh','w')
+      az = open('setup.sh', 'w')
       az.write(anzhuang_sh)
       az.close()
       os.system('sudo bash ./setup.sh')
 
 
-#检查pynput依赖，如过未安装，就使用pip安装。
 def jianchaYL():
-  test='''from pynput.mouse import *
+  test = '''from pynput.mouse import *
 import os,sys
 '''
   anzhuang()
   if zhixingJB(test) != 0:
     if os.path.isfile('/usr/bin/apt'):
-        os.system('sudo apt update')
+      os.system('sudo apt update')
     elif os.path.isfile('/usr/bin/apt-get'):
-        os.system('sudo apt-get update')
+      os.system('sudo apt-get update')
     if not os.path.isfile('/usr/bin/pip3'):
       if os.path.isfile('/usr/bin/dnf'):
         os.system('sudo dnf install -y python3-pip python3-xlib')
@@ -131,91 +390,45 @@ import os,sys
         os.system('sudo apt-get install -y python3-pip python3-xlib')
     os.system('sudo pip3 install pynput')
 
-#获取键盘按键信息。。。
-def on_press(jian):
+
+def have_module(name):
   try:
-    shubiao(format(jian.char))
-    print(jian)
-  except AttributeError:
-    kaiguanjian(format(jian))
-    print(jian)
-
-def anjian(jan):
-  if kaiguan == 1:
+    __import__(name)
+    return True
+  except Exception:
     return False
 
-def anjian2(jan):
-  if kaiguan == 0:
-    return False
 
-#持续侦听。。。
-def zhenting():
-  from pynput.keyboard import Key,Listener,Controller
+def choose_backend(argv):
+  backend_name = None
+  device_path = os.environ.get('MOUSEKEY_DEVICE')
+  if '--backend' in argv:
+    i = argv.index('--backend')
+    backend_name = argv[i + 1]
+  if '--device' in argv:
+    i = argv.index('--device')
+    device_path = argv[i + 1]
 
-  while 0==0:
-    if kaiguan == 0:
-      with Listener(on_press=on_press,on_release=anjian) as listener:
-        listener.join()
-    if kaiguan == 1:
-      with Listener(on_press=on_press,on_release=anjian2,suppress=True) as listener2:
-        listener2.join()
-
-#方向键基础位移向量
-MOVE_VECTORS={
-  '7':(-20,-25), '8':(0,-20), '9':(20,-25),
-  '4':(-20,0), '6':(30,0),
-  '1':(-30,35), '2':(0,15), '3':(30,20),
-}
-
-def accelerated_move(mouse, key):
-  #同一方向连按时步长逐步加大，换方向或停顿则重置
-  global last_move_key, last_move_ts, move_step
-  now=time.time()
-  if key != last_move_key or now-last_move_ts > 0.4:
-    move_step=1.0
-  else:
-    move_step=min(move_step*1.25, 4.0)
-  last_move_key=key
-  last_move_ts=now
-  vx,vy=MOVE_VECTORS[key]
-  mouse.move(int(vx*move_step), int(vy*move_step))
-
-
-def modified_click(mouse, button, count=1):
-  #修饰键已在物理层面按住，直接点击，点完释放
-  mouse.click(button, count)
-  release_modifiers()
-
-
-#驱动鼠标
-def shubiao(jian):
-  from pynput.mouse import Controller,Button
-  mouse=Controller()
-  global kaiguan
-  if kaiguan == 1:
-    if jian in MOVE_VECTORS:
-      print(jian)
-      accelerated_move(mouse, jian)
-    elif jian == '5':
-      modified_click(mouse, Button.left, 1)   #左键点击
-    elif jian == '-':
-      modified_click(mouse, Button.right, 1)  #右键点击
-    elif jian == '+':
-      modified_click(mouse, Button.left, 2)   #左键双击
-    elif jian == '/':
-      mouse.scroll(0,20)  #滚轮向上
-    elif jian == '*':
-      mouse.scroll(0,-30)  #滚轮向下
-    elif jian == '0':
-      mouse.press(Button.left)   #按住左键，开始拖拽
-    elif jian == '.':
-      mouse.release(Button.left) #释放左键，结束拖拽
-      release_modifiers()
+  if backend_name is None:
+    if os.environ.get('XDG_SESSION_TYPE') == 'wayland' and have_module('evdev'):
+      backend_name = 'evdev'
+    elif have_module('pynput'):
+      backend_name = 'pynput'
+    elif have_module('evdev'):
+      backend_name = 'evdev'
     else:
-      kaiguan=0
-      release_modifiers()
+      raise RuntimeError('未找到可用后端：请安装 pynput 或 python-evdev')
+
+  if backend_name == 'pynput':
+    return PynputBackend()
+  if backend_name == 'evdev':
+    return EvdevBackend(device_path)
+  raise RuntimeError('未知后端：%s（可选 pynput / evdev）' % backend_name)
+
 
 #启动
 if __name__ == '__main__':
   jianchaYL()
-  zhenting()
+  backend = choose_backend(sys.argv)
+  ctl = Controller(backend)
+  backend.listen(ctl.dispatch)
