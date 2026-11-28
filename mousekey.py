@@ -131,6 +131,7 @@ class Backend:
   def mouse_release(self, button): raise NotImplementedError
   def key_press(self, name): raise NotImplementedError
   def key_release(self, name): raise NotImplementedError
+  def type_char(self, token): raise NotImplementedError
   def listen(self, dispatch): raise NotImplementedError
 
 
@@ -154,6 +155,15 @@ class PynputBackend(Backend):
   def mouse_release(self, button): self.mouse.release(button)
   def key_press(self, name): self.kbd.press(self._mod_map[name])
   def key_release(self, name): self.kbd.release(self._mod_map[name])
+
+  def type_char(self, token):
+    #pynput 直接按字符注入，特殊键名映射到 Key
+    special = {'enter': self.Key.enter, 'backspace': self.Key.backspace,
+               'space': self.Key.space, 'tab': self.Key.tab}
+    if token in special:
+      self.kbd.press(special[token]); self.kbd.release(special[token])
+    else:
+      self.kbd.press(token); self.kbd.release(token)
 
   def _token(self, key):
     #字符键返回字符本身，特殊键返回 'Key.xxx' 形式
@@ -326,6 +336,34 @@ class EvdevBackend(Backend):
     self._open_uinput()
     self._kbd.write(self.ecodes.EV_KEY, self.MOD_EV[name], 0)
     self._kbd.syn()
+
+  def type_char(self, token):
+    #python-evdev 后端：直接写对应 KEY 码，上档字符与大写自动配 shift
+    from evdev import UInput
+    e = self.ecodes
+    if not hasattr(self, '_typeboard'):
+      caps = {e.EV_KEY: list(range(1, 84))}
+      self._typeboard = UInput(caps, name='mousekey-typeboard')
+    ui = self._typeboard
+    special = {'enter': e.KEY_ENTER, 'backspace': e.KEY_BACKSPACE, 'tab': e.KEY_TAB,
+               'space': e.KEY_SPACE}
+    if token in special:
+      code = special[token]
+    elif len(token) == 1:
+      name = 'KEY_' + token.upper()
+      code = getattr(e, name, None)
+      if code is None:
+        raise ValueError('不支持的字符: %s' % token)
+    else:
+      raise ValueError('不支持的令牌: %s' % token)
+    need_shift = token.isupper() or token in '!@#$%^&*()_+{}|:"~<>?'
+    if need_shift:
+      ui.write(e.EV_KEY, e.KEY_LEFTSHIFT, 1)
+    ui.write(e.EV_KEY, code, 1)
+    ui.write(e.EV_KEY, code, 0)
+    if need_shift:
+      ui.write(e.EV_KEY, e.KEY_LEFTSHIFT, 0)
+    ui.syn()
 
   def listen(self, dispatch):
     e = self.ecodes
@@ -529,6 +567,71 @@ class CtypesEvdevBackend(Backend):
   def key_release(self, name):
     self._open_devices()
     self._emit(self._kbd_fd, EV_KEY, self.MOD_CODE[name], 0)
+
+  # ===== 远程键盘：完整字符输入用的独立 uinput 设备 =====
+  CHAR_SCAN = None
+  SHIFTED_SCAN = None
+  SPECIAL_SCAN = None
+
+  def _build_scan_maps(self):
+    #字符 -> 基础扫描码（US 布局，linux/input-event-codes.h）
+    rows = [
+      (2, '1234567890'), (12, '-='), (16, 'qwertyuiop'), (26, '[]'),
+      (30, 'asdfghjkl'), (39, ";'"), (41, '`'), (43, '\\'),
+      (44, 'zxcvbnm'), (51, ',./'),
+    ]
+    self.CHAR_SCAN = {}
+    for start, chars in rows:
+      for i, ch in enumerate(chars):
+        self.CHAR_SCAN[ch] = start + i
+    self.CHAR_SCAN[' '] = 57
+    #上档字符 -> 基础键扫描码（配合 shift 注入）
+    shifted = '!@#$%^&*()_+{}|:"~<>?'
+    bases = '1234567890-=[]\\;\'`,./'
+    assert len(shifted) == len(bases), (len(shifted), len(bases))
+    self.SHIFTED_SCAN = dict(zip(shifted, [self.CHAR_SCAN[b] for b in bases]))
+    self.SPECIAL_SCAN = {'enter': 28, 'backspace': 14, 'tab': 15, 'space': 57}
+
+  def _open_type_device(self):
+    if getattr(self, '_type_fd', None) is not None:
+      return
+    self._build_scan_maps()
+    bits = sorted(set(self.CHAR_SCAN.values()) |
+                  set(self.SPECIAL_SCAN.values()) |
+                  {42, 54})  # 左右 shift
+    self._type_fd = self._create_uinput('mousekey-typeboard', bits, [])
+
+  def _raw_key(self, code, down):
+    self._emit(self._type_fd, EV_KEY, code, 1 if down else 0)
+
+  def type_char(self, token):
+    self._open_type_device()
+    if token in self.SPECIAL_SCAN:
+      self._raw_key(self.SPECIAL_SCAN[token], True)
+      self._raw_key(self.SPECIAL_SCAN[token], False)
+      return
+    if token in self.SHIFTED_SCAN:
+      self._raw_key(42, True)
+      self._raw_key(self.SHIFTED_SCAN[token], True)
+      self._raw_key(self.SHIFTED_SCAN[token], False)
+      self._raw_key(42, False)
+      return
+    upper = False
+    if token not in self.CHAR_SCAN:
+      if len(token) == 1 and token.isalpha() and token.lower() in self.CHAR_SCAN:
+        upper = True
+        token = token.lower()
+      else:
+        raise ValueError('不支持的字符: %s' % token)
+    code = self.CHAR_SCAN[token]
+    if upper:
+      self._raw_key(42, True)
+      self._raw_key(code, True)
+      self._raw_key(code, False)
+      self._raw_key(42, False)
+    else:
+      self._raw_key(code, True)
+      self._raw_key(code, False)
 
   def listen(self, dispatch):
     #阻塞读取，每次按 input_event 大小取一条
@@ -761,13 +864,19 @@ button.key small { font-weight:400; font-size:12px; color:#9fb4d8; }
 button.wide { grid-column:span 2; }
 button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 #status { margin-top:12px; font-size:13px; color:#7d8aa0; min-height:18px; }
+.kbpad { grid-template-columns:repeat(10,1fr); gap:5px; }
+button.kb { height:46px; border:1px solid #2a3345; border-radius:10px; background:#1b2230;
+            color:#e6e8eb; font-size:15px; font-weight:600; touch-action:none; user-select:none; }
+button.kb:active, button.kb.hold { background:#2f4a7a; border-color:#5b82c0; }
+button.kb.wide { grid-column:span 3; }
+#kbshift.on { background:#2f4a7a; border-color:#5b82c0; }
 </style>
 </head>
 <body>
 <h1>欧侃鼠标远程</h1>
 <div class="tabs">
   <button id="tab1" class="active" onclick="showTab(1)">数字键盘</button>
-  <button id="tab2" onclick="showTab(2)">笔记本键盘</button>
+  <button id="tab2" onclick="showTab(2)">键盘</button>
 </div>
 
 <div class="pad active" id="pad1">
@@ -788,22 +897,34 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
   <button class="key fn" data-k="+" data-repeat="0">+ 双击</button>
 </div>
 
-<div class="pad" id="pad2">
-  <button class="key fn" data-k="y" data-repeat="1">y 轮上</button>
-  <button class="key fn" data-k="n" data-repeat="1">n 轮下</button>
-  <button class="key fn" data-k="h" data-repeat="0">h 右键</button>
-  <button class="key" data-k="7" data-repeat="1">7</button>
-  <button class="key" data-k="8" data-repeat="1">8</button>
-  <button class="key" data-k="9" data-repeat="1">9</button>
-  <button class="key" data-k="u" data-repeat="1">u 左</button>
-  <button class="key" data-k="i" data-repeat="0">i 单击</button>
-  <button class="key" data-k="o" data-repeat="1">o 右</button>
-  <button class="key" data-k="j" data-repeat="1">j</button>
-  <button class="key" data-k="k" data-repeat="1">k</button>
-  <button class="key" data-k="l" data-repeat="1">l</button>
-  <button class="key wide" data-k="m" data-repeat="0">m 按住左键</button>
-  <button class="key" data-k="," data-repeat="0">, 释放</button>
-  <button class="key fn" data-k="=" data-repeat="0">= 双击</button>
+<div class="pad kbpad" id="pad2">
+  <button class="kb" data-k="1">1</button><button class="kb" data-k="2">2</button>
+  <button class="kb" data-k="3">3</button><button class="kb" data-k="4">4</button>
+  <button class="kb" data-k="5">5</button><button class="kb" data-k="6">6</button>
+  <button class="kb" data-k="7">7</button><button class="kb" data-k="8">8</button>
+  <button class="kb" data-k="9">9</button><button class="kb" data-k="0">0</button>
+
+  <button class="kb" data-k="q">q</button><button class="kb" data-k="w">w</button>
+  <button class="kb" data-k="e">e</button><button class="kb" data-k="r">r</button>
+  <button class="kb" data-k="t">t</button><button class="kb" data-k="y">y</button>
+  <button class="kb" data-k="u">u</button><button class="kb" data-k="i">i</button>
+  <button class="kb" data-k="o">o</button><button class="kb" data-k="p">p</button>
+
+  <button class="kb" data-k="a">a</button><button class="kb" data-k="s">s</button>
+  <button class="kb" data-k="d">d</button><button class="kb" data-k="f">f</button>
+  <button class="kb" data-k="g">g</button><button class="kb" data-k="h">h</button>
+  <button class="kb" data-k="j">j</button><button class="kb" data-k="k">k</button>
+  <button class="kb" data-k="l">l</button><button class="kb" data-k="enter">回车</button>
+
+  <button class="kb" id="kbshift" data-k="shift">⇧</button>
+  <button class="kb" data-k="z">z</button><button class="kb" data-k="x">x</button>
+  <button class="kb" data-k="c">c</button><button class="kb" data-k="v">v</button>
+  <button class="kb" data-k="b">b</button><button class="kb" data-k="n">n</button>
+  <button class="kb" data-k="m">m</button><button class="kb" data-k="backspace">退格</button>
+
+  <button class="kb wide" data-k=",">,</button>
+  <button class="kb wide" data-k="space">空格</button>
+  <button class="kb wide" data-k=".">.</button>
 </div>
 
 <div id="status"></div>
@@ -835,6 +956,51 @@ document.querySelectorAll('button.key').forEach(btn=>{
   btn.addEventListener('mousedown',()=>start(btn));
   btn.addEventListener('mouseup',()=>stop(btn));
   btn.addEventListener('mouseleave',()=>stop(btn));
+});
+
+// ===== 键盘标签：远程输入文字 =====
+let kbShift=false;
+const SHIFT_MAP={
+  '1':'!','2':'@','3':'#','4':'$','5':'%','6':'^','7':'&','8':'*','9':'(','0':')',
+  ',':'<','.':'>','/':'?',';':':','"':"'",'[':'{',']':'}','`':'~','-':'_','=':'+'
+};
+async function sendType(k){
+  try{
+    const r=await fetch('/type?key='+encodeURIComponent(k),{method:'POST'});
+    const d=await r.json();
+    statusEl.textContent=d.ok?('已输入: '+k):('错误: '+d.error);
+  }catch(e){statusEl.textContent='连接失败';}
+}
+function toggleShift(){
+  kbShift=!kbShift;
+  document.getElementById('kbshift').classList.toggle('on',kbShift);
+  document.querySelectorAll('#pad2 button.kb').forEach(btn=>{
+    const k=btn.dataset.k;
+    if(k.length!==1) return;
+    if(kbShift){
+      btn.textContent = SHIFT_MAP[k] || k.toUpperCase();
+    } else {
+      btn.textContent = k;
+    }
+  });
+}
+document.querySelectorAll('#pad2 button.kb').forEach(btn=>{
+  function down(e){
+    e.preventDefault();
+    const k=btn.dataset.k;
+    if(k==='shift'){toggleShift();return;}
+    btn.classList.add('hold');
+    let out=k;
+    if(kbShift && k.length===1){out=SHIFT_MAP[k]||k.toUpperCase();}
+    sendType(out);
+  }
+  function up(e){e.preventDefault();btn.classList.remove('hold');}
+  btn.addEventListener('touchstart',down,{passive:false});
+  btn.addEventListener('touchend',up,{passive:false});
+  btn.addEventListener('touchcancel',up);
+  btn.addEventListener('mousedown',down);
+  btn.addEventListener('mouseup',up);
+  btn.addEventListener('mouseleave',up);
 });
 </script>
 </body>
@@ -921,7 +1087,21 @@ def make_web_handler(ctl):
         self._need_auth()
         return
       from urllib.parse import urlparse, parse_qs
-      if self.path.split('?')[0] != '/action':
+      path = self.path.split('?')[0]
+      if path == '/type':
+        #键盘标签：远程输入字符
+        key = (parse_qs(urlparse(self.path).query).get('key') or [''])[0]
+        if len(key) != 1 and key not in ('enter', 'backspace', 'tab', 'space'):
+          self._json({'ok': False, 'error': '不支持的按键: %s' % key}, 400)
+          return
+        try:
+          ctl.backend.type_char(key)
+        except Exception as e:
+          self._json({'ok': False, 'error': str(e)}, 400)
+          return
+        self._json({'ok': True, 'key': key})
+        return
+      if path != '/action':
         self._json({'ok': False, 'error': 'not found'}, 404)
         return
       key = (parse_qs(urlparse(self.path).query).get('key') or [''])[0]
