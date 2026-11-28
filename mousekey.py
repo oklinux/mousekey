@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3on
+#!/usr/bin/env python3
 #coding: utf-8
 sshuoming='''
 欧侃鼠标导航 0.1
@@ -17,18 +17,19 @@ sshuoming='''
      司延腾@Linux人社区
 '''
 
-from select import select
 import os
 import sys
+import tempfile
 kaiguan=0
 
-anzhuang_sh='''#!nin/bash
+anzhuang_sh='''#!/bin/bash
 mkdir -p /usr/share/ok-mousekey
-cp %s /usr/share/ok-mousekey
+cp %s /usr/share/ok-mousekey/mousekey.py
 echo "#!/bin/bash
 python3 /usr/share/ok-mousekey/mousekey.py RUN >/dev/null &
 ">/usr/bin/mousekey
-chmod -R 777 /usr/share/ok-mousekey /usr/bin/mousekey
+chmod 755 /usr/bin/mousekey
+chmod 755 /usr/share/ok-mousekey/mousekey.py
 tee<<desktop>/usr/share/autostart/mousekey.desktop
 [Desktop Entry]
 Name=mousekey
@@ -36,7 +37,7 @@ Exec=mousekey
 Icon=
 Type=Application
 desktop
-rm -rf $0
+rm -f $0
 ''' % sys.argv[0]
 
 
@@ -49,16 +50,16 @@ def kaiguanjian(cs):
   aj = Key
   if kaiguan != 2:
     if cs in '.alt':
-      jp.press(cs.alt)
+      jp.press(aj.alt)
       kaiguan=2
     if cs in '.ctrl':
-      jp.press(cs.ctrl)
+      jp.press(aj.ctrl)
       kaiguan=2
     if cs in '.cmd':
-      jp.press(cs.cmd)
+      jp.press(aj.cmd)
       kaiguan=2
     if cs in '.shift':
-      jp.press(cs.shift_r)
+      jp.press(aj.shift_r)
       kaiguan=2
   else:
     kaiguan=0
@@ -70,13 +71,14 @@ def kaiguanjian(cs):
 
 #为检查依赖做准备。。。
 def zhixingJB(JMJB):
-  JBWenjian=open('/dev/shm/testemp.py','w')
-  JBWenjian.write(JMJB)
-  JBWenjian.close()
-  zhixingJG=os.system('python3 /dev/shm/testemp.py')
+  fd, JBWenjian = tempfile.mkstemp(suffix='.py', prefix='mousekey-check-', dir='/dev/shm')
+  with os.fdopen(fd, 'w') as f:
+    f.write(JMJB)
+  zhixingJG=os.system('python3 %s' % JBWenjian)
+  os.unlink(JBWenjian)
   return zhixingJG
 
-#利用shell把本软件安装到系统中，并设置成随桌面启动。。。e
+#利用shell把本软件安装到系统中，并设置成随桌面启动。。。
 def anzhuang():
   for cs in sys.argv:
     if cs == 'setup':
@@ -93,17 +95,17 @@ import os,sys
 '''
   anzhuang()
   if zhixingJB(test) != 0:
-    if not os.path.isfile('/usr/bin/apt'):
+    if os.path.isfile('/usr/bin/apt'):
         os.system('sudo apt update')
-    elif not os.path.isfile('/usr/bin/apt-get'):
+    elif os.path.isfile('/usr/bin/apt-get'):
         os.system('sudo apt-get update')
     if not os.path.isfile('/usr/bin/pip3'):
-      if os.path.isfile('/usr/bin/yum'):
-        os.system('sudo yum install python3-pip python3-xlib')
-      if os.path.isfile('/usr/bin/apt-get'):
+      if os.path.isfile('/usr/bin/dnf'):
+        os.system('sudo dnf install -y python3-pip python3-xlib')
+      elif os.path.isfile('/usr/bin/yum'):
+        os.system('sudo yum install -y python3-pip python3-xlib')
+      elif os.path.isfile('/usr/bin/apt-get'):
         os.system('sudo apt-get install -y python3-pip python3-xlib')
-      if os.path.isfile('/usr/bin/yum'):
-        os.system('sudo dmf install python-pip python3-xlib')
     os.system('sudo pip3 install pynput')
 
 #获取键盘按键信息。。。
@@ -153,7 +155,7 @@ def shubiao(jian):
     elif jian in '4':
       mouse.move(-20,0)
     elif jian in '5':
-      mouse.click(Button.left,1)   #左键在单击
+      mouse.click(Button.left,1)   #左键单击
     elif jian in '6':
       mouse.move(30,0)
     elif jian in '1':
@@ -163,15 +165,15 @@ def shubiao(jian):
     elif jian in '3':
       mouse.move(30,20)
     elif jian in '-':
-      mouse.click(Button.right,1)   #左键双击
+      mouse.click(Button.right,1)  #右键单击
     elif jian in '+':
-      mouse.click(Button.left,1)   #右键单击
+      mouse.click(Button.left,1)   #左键单击
     elif jian in '/':
-      mouse.scroll(0,20)  #滚轮向下移动一个单位
+      mouse.scroll(0,20)  #滚轮向上
     elif jian in '*':
-      mouse.scroll(0,-30)  #轮向上移动一个单位
+      mouse.scroll(0,-30)  #滚轮向下
     elif jian in '0' or jian in '.':
-      mouse.click(Button.left)   #左键在按住
+      mouse.click(Button.left)   #左键单击（拖拽待实现）
     else:
       kaiguan=0
 
