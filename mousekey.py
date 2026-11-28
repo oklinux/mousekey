@@ -84,24 +84,6 @@ def _ioctl(fd, request, arg=0):
 
 
 
-anzhuang_sh='''#!/bin/bash
-mkdir -p /usr/share/ok-mousekey
-cp %s /usr/share/ok-mousekey/mousekey.py
-echo "#!/bin/bash
-python3 /usr/share/ok-mousekey/mousekey.py RUN >/dev/null &
-">/usr/bin/mousekey
-chmod 755 /usr/bin/mousekey
-chmod 755 /usr/share/ok-mousekey/mousekey.py
-tee<<desktop>/usr/share/autostart/mousekey.desktop
-[Desktop Entry]
-Name=mousekey
-Exec=mousekey
-Icon=
-Type=Application
-desktop
-rm -f $0
-''' % sys.argv[0]
-
 # 修饰键统一令牌
 MOD_TOKENS={
   'Key.alt':'alt',
@@ -675,20 +657,10 @@ def zhixingJB(JMJB):
   return zhixingJG
 
 
-def anzhuang():
-  for cs in sys.argv:
-    if cs == 'setup':
-      az = open('setup.sh', 'w')
-      az.write(anzhuang_sh)
-      az.close()
-      os.system('sudo bash ./setup.sh')
-
-
 def jianchaYL():
   test = '''from pynput.mouse import *
 import os,sys
 '''
-  anzhuang()
   if zhixingJB(test) != 0:
     if os.path.isfile('/usr/bin/apt'):
       os.system('sudo apt update')
@@ -957,15 +929,8 @@ def open_firewall():
 
 
 def install_all():
-  # 本机键盘部分：沿用原有桌面自启脚本
-  with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as t:
-    t.write(anzhuang_sh)
-    setup_sh = t.name
-  sh('bash %s' % setup_sh)
-  try:
-    os.unlink(setup_sh)
-  except FileNotFoundError:
-    pass  # anzhuang_sh 自带 rm -f $0，可能已自行删除
+  #清理旧版桌面自启残留
+  sh('rm -f /usr/share/autostart/mousekey.desktop /usr/bin/mousekey')
   # 远程部分：单文件复制 + 服务
   sh('mkdir -p %s' % INSTALL_DIR)
   sh('cp %s %s/mousekey.py' % (os.path.abspath(__file__), INSTALL_DIR))
