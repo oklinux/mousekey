@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 #coding: utf-8
 sshuoming='''
-欧侃鼠标导航 0.1
+欧侃鼠标导航 0.2
 使用方法：
 一，安装
 在终端下执行python3 ./mousekey.py setup
@@ -9,6 +9,7 @@ sshuoming='''
 提示：您在安装或者首次运行本脚本会自动安装pip3、Python-xlib和pynput
 二，使用
 基本延续了Windows的鼠标键和KDE3、4时代的鼠标导航功能，但把/和*两个键设定为鼠标滚轮，给将来支持安卓应用做准备。除了右侧的数字小键盘区，主键盘区的数字键和相关符号键拥有同等作用。按Num Lock键一到两下进入鼠标控制状态，按任意一个非鼠标控制键即退出鼠标控制状态。注：小键盘在数字输入状态才能控制鼠标。
+0 按住左键、. 释放左键，可配合方向键拖拽；先按 Ctrl/Shift/Alt 再点鼠标键为带修饰键的点击；长按方向键会逐步加速。
 作者信息：
 作者：陈欧侃<sjchenkan@qq.com>
 语言：基于Python3加pynput模块开发
@@ -19,8 +20,17 @@ sshuoming='''
 
 import os
 import sys
+import time
 import tempfile
+
+# 0 关闭 / 1 鼠标模式
 kaiguan=0
+# 当前按住的键盘修饰键（pynput Key 对象列表）
+held_modifiers=[]
+# 方向键加速状态
+last_move_key=''
+last_move_ts=0.0
+move_step=0
 
 anzhuang_sh='''#!/bin/bash
 mkdir -p /usr/share/ok-mousekey
@@ -41,31 +51,44 @@ rm -f $0
 ''' % sys.argv[0]
 
 
+def release_modifiers():
+  #释放所有按住的修饰键，避免按键卡住
+  global held_modifiers
+  if not held_modifiers:
+    return
+  from pynput.keyboard import Key,Controller
+  ctl=Controller()
+  for k in held_modifiers:
+    ctl.release(k)
+  held_modifiers=[]
+
+
 def kaiguanjian(cs):
-  #鼠标导航开关
+  #鼠标导航开关与修饰键
   global kaiguan
   global jp
+  global held_modifiers
   from pynput.keyboard import Key,Controller
   jp = Controller()
   aj = Key
-  if kaiguan != 2:
-    if cs in '.alt':
-      jp.press(aj.alt)
-      kaiguan=2
-    if cs in '.ctrl':
-      jp.press(aj.ctrl)
-      kaiguan=2
-    if cs in '.cmd':
-      jp.press(aj.cmd)
-      kaiguan=2
-    if cs in '.shift':
-      jp.press(aj.shift_r)
-      kaiguan=2
-  else:
-    kaiguan=0
+
+  # 鼠标模式下记录修饰键，不改变模式，供后续点击组合使用
+  if kaiguan == 1:
+    if cs in '.alt' and aj.alt not in held_modifiers:
+      jp.press(aj.alt); held_modifiers.append(aj.alt)
+    if cs in '.ctrl' and aj.ctrl not in held_modifiers:
+      jp.press(aj.ctrl); held_modifiers.append(aj.ctrl)
+    if cs in '.cmd' and aj.cmd not in held_modifiers:
+      jp.press(aj.cmd); held_modifiers.append(aj.cmd)
+    if cs in '.shift' and aj.shift_r not in held_modifiers:
+      jp.press(aj.shift_r); held_modifiers.append(aj.shift_r)
 
   if cs in 'Key.num_lock':
-    kaiguan=1
+    if kaiguan == 1:
+      kaiguan=0
+      release_modifiers()
+    else:
+      kaiguan=1
 
   return int(kaiguan)
 
@@ -116,7 +139,6 @@ def on_press(jian):
   except AttributeError:
     kaiguanjian(format(jian))
     print(jian)
-    #shubiao(format(jian))
 
 def anjian(jan):
   if kaiguan == 1:
@@ -138,44 +160,60 @@ def zhenting():
       with Listener(on_press=on_press,on_release=anjian2,suppress=True) as listener2:
         listener2.join()
 
+#方向键基础位移向量
+MOVE_VECTORS={
+  '7':(-20,-25), '8':(0,-20), '9':(20,-25),
+  '4':(-20,0), '6':(30,0),
+  '1':(-30,35), '2':(0,15), '3':(30,20),
+}
+
+def accelerated_move(mouse, key):
+  #同一方向连按时步长逐步加大，换方向或停顿则重置
+  global last_move_key, last_move_ts, move_step
+  now=time.time()
+  if key != last_move_key or now-last_move_ts > 0.4:
+    move_step=1.0
+  else:
+    move_step=min(move_step*1.25, 4.0)
+  last_move_key=key
+  last_move_ts=now
+  vx,vy=MOVE_VECTORS[key]
+  mouse.move(int(vx*move_step), int(vy*move_step))
+
+
+def modified_click(mouse, button, count=1):
+  #修饰键已在物理层面按住，直接点击，点完释放
+  mouse.click(button, count)
+  release_modifiers()
+
+
 #驱动鼠标
 def shubiao(jian):
   from pynput.mouse import Controller,Button
   mouse=Controller()
-  #设置鼠标键
   global kaiguan
   if kaiguan == 1:
-    if jian in '7':
+    if jian in MOVE_VECTORS:
       print(jian)
-      mouse.move(-20,-25)
-    elif jian in '8':
-      mouse.move(0,-20)
-    elif jian in '9':
-      mouse.move(20,-25)
-    elif jian in '4':
-      mouse.move(-20,0)
-    elif jian in '5':
-      mouse.click(Button.left,1)   #左键单击
-    elif jian in '6':
-      mouse.move(30,0)
-    elif jian in '1':
-      mouse.move(-30,35)
-    elif jian in '2':
-      mouse.move(0,15)
-    elif jian in '3':
-      mouse.move(30,20)
-    elif jian in '-':
-      mouse.click(Button.right,1)  #右键单击
-    elif jian in '+':
-      mouse.click(Button.left,1)   #左键单击
-    elif jian in '/':
+      accelerated_move(mouse, jian)
+    elif jian == '5':
+      modified_click(mouse, Button.left, 1)   #左键点击
+    elif jian == '-':
+      modified_click(mouse, Button.right, 1)  #右键点击
+    elif jian == '+':
+      modified_click(mouse, Button.left, 2)   #左键双击
+    elif jian == '/':
       mouse.scroll(0,20)  #滚轮向上
-    elif jian in '*':
+    elif jian == '*':
       mouse.scroll(0,-30)  #滚轮向下
-    elif jian in '0' or jian in '.':
-      mouse.click(Button.left)   #左键单击（拖拽待实现）
+    elif jian == '0':
+      mouse.press(Button.left)   #按住左键，开始拖拽
+    elif jian == '.':
+      mouse.release(Button.left) #释放左键，结束拖拽
+      release_modifiers()
     else:
       kaiguan=0
+      release_modifiers()
 
 #启动
 if __name__ == '__main__':
