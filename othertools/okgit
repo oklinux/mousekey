@@ -17,7 +17,8 @@ cnf() {
 	fi
 	# 已有全局凭据缓存，不再打扰用户
 	have_cred && return 0
-	echo "Git User and Password?"
+	echo "Git 用户名 / 密码或访问令牌（PAT）："
+	echo "  提示：GitHub 自 2021-08 起不再接受账号密码推送，须用 PAT 或 SSH 密钥；Gitee 仍支持密码。"
 	read U P
 	[ -z "$P" ] && return 1
 	if [ -n "$1" ]; then
@@ -65,6 +66,15 @@ case "$0" in
 esac
 
 cnf "$1" || exit 1
+
+# 远端为 GitHub 的 HTTPS 地址时给出提醒（账号密码方式已被 GitHub 停用）
+url=$(git remote get-url "$remote" 2>/dev/null)
+case "$url" in
+	*github.com*)
+		echo "注意：远端 $url 使用 HTTPS，GitHub 推送需 PAT 或 SSH 密钥，账号密码会被拒。"
+		echo "      可改用：git remote set-url $remote git@github.com:<用户>/<仓库>.git"
+		;;
+esac
 
 echo 请输入更改摘要
 read jl
