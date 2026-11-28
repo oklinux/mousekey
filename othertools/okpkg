@@ -234,10 +234,11 @@ check_system_components() {
 		usr/bin/systemd|bin/systemd|usr/bin/dpkg|usr/bin/apt|usr/bin/apt-*|\
 		usr/bin/dpkg-*|usr/bin/installpkg|sbin/installpkg)
 			hits="$hits $rel" ;;
-		# Qt
-		*/libQt*.so*|*/qt5/*|*/qt6/*|*/qt/plugins/*|\
-		*/libQt5Core*|*/libQt6Core*|*/libQt5Gui*|*/libQt6Gui*|\
-		*/libQt5Widgets*|*/libQt6Widgets*|*/libQt5Network*|*/libQt6Network*)
+		# Qt：只拦系统位置的 Qt，应用自带（/opt/应用、应用私有目录里的 qt）不算
+		usr/lib/libQt*.so*|lib/libQt*.so*|\
+		usr/lib/*-linux-*/libQt*.so*|lib/*-linux-*/libQt*.so*|\
+		usr/lib/qt5/*|usr/lib/qt6/*|usr/lib/qt/*|\
+		usr/lib/*-linux-*/qt5/*|usr/lib/*-linux-*/qt6/*)
 			hits="$hits $rel" ;;
 		# GTK / GLib 系
 		*/libgtk-*.so*|*/libgdk-*.so*|*/libgdk_pixbuf*|*/libglib-*.so*|\
