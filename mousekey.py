@@ -735,6 +735,8 @@ def choose_backend(argv):
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+INSTALL_DIR = '/usr/share/ok-mousekey'
+
 PAGE = '''<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -745,39 +747,75 @@ PAGE = '''<!DOCTYPE html>
 * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
 body { background:#0f1115; color:#e6e8eb; font-family:system-ui,sans-serif;
        min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:14px; }
-h1 { font-size:16px; font-weight:600; margin:6px 0 14px; color:#9fb4d8; }
-.pad { width:100%; max-width:420px; display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
-button { height:64px; border:1px solid #2a3345; border-radius:14px; background:#1b2230;
-         color:#e6e8eb; font-size:20px; font-weight:600; touch-action:none; user-select:none; }
-button:active, button.hold { background:#2f4a7a; border-color:#5b82c0; }
+h1 { font-size:16px; font-weight:600; margin:6px 0 12px; color:#9fb4d8; }
+.tabs { width:100%; max-width:420px; display:flex; gap:8px; margin-bottom:12px; }
+.tabs button { flex:1; height:42px; border-radius:10px; font-size:15px; background:#171d28;
+               color:#9fb4d8; border:1px solid #2a3345; }
+.tabs button.active { background:#2f4a7a; color:#fff; border-color:#5b82c0; }
+.pad { width:100%; max-width:420px; display:none; grid-template-columns:repeat(3,1fr); gap:10px; }
+.pad.active { display:grid; }
+button.key { height:64px; border:1px solid #2a3345; border-radius:14px; background:#1b2230;
+         color:#e6e8eb; font-size:18px; font-weight:600; touch-action:none; user-select:none; }
+button.key:active, button.key.hold { background:#2f4a7a; border-color:#5b82c0; }
+button.key small { font-weight:400; font-size:12px; color:#9fb4d8; }
 button.wide { grid-column:span 2; }
-button.fn { height:48px; font-size:15px; background:#171d28; color:#9fb4d8; }
+button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 #status { margin-top:12px; font-size:13px; color:#7d8aa0; min-height:18px; }
 </style>
 </head>
 <body>
-<h1>欧侃鼠标远程 · 数字键盘</h1>
-<div class="pad">
-  <button class="fn" data-k="/" data-repeat="1">/ 轮上</button>
-  <button class="fn" data-k="*" data-repeat="1">* 轮下</button>
-  <button class="fn" data-k="-" data-repeat="0">- 右键</button>
-  <button data-k="7" data-repeat="1">7</button>
-  <button data-k="8" data-repeat="1">8</button>
-  <button data-k="9" data-repeat="1">9</button>
-  <button data-k="4" data-repeat="1">4</button>
-  <button data-k="5" data-repeat="0">5 单击</button>
-  <button data-k="6" data-repeat="1">6</button>
-  <button data-k="1" data-repeat="1">1</button>
-  <button data-k="2" data-repeat="1">2</button>
-  <button data-k="3" data-repeat="1">3</button>
-  <button class="wide" data-k="0" data-repeat="0">0 按住左键</button>
-  <button data-k="." data-repeat="0">. 释放</button>
-  <button class="fn" data-k="+" data-repeat="0">+ 双击</button>
+<h1>欧侃鼠标远程</h1>
+<div class="tabs">
+  <button id="tab1" class="active" onclick="showTab(1)">数字键盘</button>
+  <button id="tab2" onclick="showTab(2)">笔记本键盘</button>
 </div>
+
+<div class="pad active" id="pad1">
+  <button class="key fn" data-k="/" data-repeat="1">/ 轮上</button>
+  <button class="key fn" data-k="*" data-repeat="1">* 轮下</button>
+  <button class="key fn" data-k="-" data-repeat="0">- 右键</button>
+  <button class="key" data-k="7" data-repeat="1">7</button>
+  <button class="key" data-k="8" data-repeat="1">8</button>
+  <button class="key" data-k="9" data-repeat="1">9</button>
+  <button class="key" data-k="4" data-repeat="1">4</button>
+  <button class="key" data-k="5" data-repeat="0">5<br><small>单击</small></button>
+  <button class="key" data-k="6" data-repeat="1">6</button>
+  <button class="key" data-k="1" data-repeat="1">1</button>
+  <button class="key" data-k="2" data-repeat="1">2</button>
+  <button class="key" data-k="3" data-repeat="1">3</button>
+  <button class="key wide" data-k="0" data-repeat="0">0 按住左键</button>
+  <button class="key" data-k="." data-repeat="0">. 释放</button>
+  <button class="key fn" data-k="+" data-repeat="0">+ 双击</button>
+</div>
+
+<div class="pad" id="pad2">
+  <button class="key fn" data-k="y" data-repeat="1">y 轮上</button>
+  <button class="key fn" data-k="n" data-repeat="1">n 轮下</button>
+  <button class="key fn" data-k="h" data-repeat="0">h 右键</button>
+  <button class="key" data-k="7" data-repeat="1">7</button>
+  <button class="key" data-k="8" data-repeat="1">8</button>
+  <button class="key" data-k="9" data-repeat="1">9</button>
+  <button class="key" data-k="u" data-repeat="1">u 左</button>
+  <button class="key" data-k="i" data-repeat="0">i 单击</button>
+  <button class="key" data-k="o" data-repeat="1">o 右</button>
+  <button class="key" data-k="j" data-repeat="1">j</button>
+  <button class="key" data-k="k" data-repeat="1">k</button>
+  <button class="key" data-k="l" data-repeat="1">l</button>
+  <button class="key wide" data-k="m" data-repeat="0">m 按住左键</button>
+  <button class="key" data-k="," data-repeat="0">, 释放</button>
+  <button class="key fn" data-k="=" data-repeat="0">= 双击</button>
+</div>
+
 <div id="status"></div>
 <script>
 const statusEl=document.getElementById('status');
 let timer=null;
+function showTab(n){
+  document.getElementById('tab1').classList.toggle('active',n===1);
+  document.getElementById('tab2').classList.toggle('active',n===2);
+  document.getElementById('pad1').classList.toggle('active',n===1);
+  document.getElementById('pad2').classList.toggle('active',n===2);
+}
 async function send(k){
   try{
     const r=await fetch('/action?key='+encodeURIComponent(k),{method:'POST'});
@@ -790,7 +828,7 @@ function start(btn){
   if(btn.dataset.repeat==='1'){clearInterval(timer);timer=setInterval(()=>send(k),130);}
 }
 function stop(btn){btn.classList.remove('hold');clearInterval(timer);timer=null;}
-document.querySelectorAll('button').forEach(btn=>{
+document.querySelectorAll('button.key').forEach(btn=>{
   btn.addEventListener('touchstart',e=>{e.preventDefault();start(btn);},{passive:false});
   btn.addEventListener('touchend',e=>{e.preventDefault();stop(btn);},{passive:false});
   btn.addEventListener('touchcancel',()=>stop(btn));
@@ -803,6 +841,33 @@ document.querySelectorAll('button').forEach(btn=>{
 </html>'''
 
 REMOTE_KEYS = set(MOVE_VECTORS) | {'5', '-', '+', '/', '*', '0', '.'}
+SECRET_FILE = INSTALL_DIR + '/secret'
+DEFAULT_PASSWORD = 'okmouse'
+
+
+def hash_password(pw, salt=None):
+  import hashlib, binascii
+  if salt is None:
+    salt = binascii.hexlify(os.urandom(8)).decode()
+  digest = hashlib.sha256((salt + pw).encode()).hexdigest()
+  return salt + ':' + digest
+
+
+def check_password(pw):
+  if not os.path.isfile(SECRET_FILE):
+    return pw == DEFAULT_PASSWORD
+  line = open(SECRET_FILE).read().strip()
+  salt, digest = line.split(':', 1)
+  import hashlib
+  return hashlib.sha256((salt + pw).encode()).hexdigest() == digest
+
+
+def set_password(new_pw):
+  sh('mkdir -p %s' % INSTALL_DIR)
+  with open(SECRET_FILE, 'w') as f:
+    f.write(hash_password(new_pw))
+  sh('chmod 600 %s' % SECRET_FILE)
+  print('密码已更新，配置文件 %s' % SECRET_FILE)
 
 
 def make_web_handler(ctl):
@@ -818,7 +883,29 @@ def make_web_handler(ctl):
       self.end_headers()
       self.wfile.write(body)
 
+    def _need_auth(self):
+      self.send_response(401)
+      self.send_header('WWW-Authenticate',
+                       'Basic realm="mousekey", charset="UTF-8"')
+      self.send_header('Content-Length', '0')
+      self.end_headers()
+
+    def _authed(self):
+      import base64
+      header = self.headers.get('Authorization', '')
+      if not header.startswith('Basic '):
+        return False
+      try:
+        decoded = base64.b64decode(header[6:]).decode('utf-8')
+        user, pw = decoded.split(':', 1)
+      except Exception:
+        return False
+      return user == 'mousekey' and check_password(pw)
+
     def do_GET(self):
+      if not self._authed():
+        self._need_auth()
+        return
       if self.path.split('?')[0] == '/':
         body = PAGE.encode()
         self.send_response(200)
@@ -830,11 +917,17 @@ def make_web_handler(ctl):
         self._json({'ok': False, 'error': 'not found'}, 404)
 
     def do_POST(self):
+      if not self._authed():
+        self._need_auth()
+        return
       from urllib.parse import urlparse, parse_qs
       if self.path.split('?')[0] != '/action':
         self._json({'ok': False, 'error': 'not found'}, 404)
         return
       key = (parse_qs(urlparse(self.path).query).get('key') or [''])[0]
+      #笔记本标签的物理键先翻译成逻辑令牌
+      if key in LAPTOP_TOKEN:
+        key = LAPTOP_TOKEN[key]
       if key not in REMOTE_KEYS:
         self._json({'ok': False, 'error': '不支持的按键: %s' % key}, 400)
         return
@@ -866,7 +959,6 @@ def run_remote(port):
 
 
 # ========== 安装：桌面自启 + 远程服务一次配齐 ==========
-INSTALL_DIR = '/usr/share/ok-mousekey'
 SYSTEMD_UNIT = '''[Unit]
 Description=OK Mouse Remote (phone keypad web service)
 After=network.target
@@ -981,6 +1073,12 @@ def main():
     return
   if args and args[0] == 'remove':
     remove_all()
+    return
+  if args and args[0] in ('passwd', 'password'):
+    if len(args) < 2:
+      print('用法：mousekey passwd 新密码')
+      return
+    set_password(args[1])
     return
   if args and args[0] == 'remote':
     port = int(args[1]) if len(args) > 1 and args[1].isdigit() else 3062
