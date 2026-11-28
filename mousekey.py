@@ -10,6 +10,15 @@ sshuoming='''
 二，使用
 基本延续了Windows的鼠标键和KDE3、4时代的鼠标导航功能，但把/和*两个键设定为鼠标滚轮，给将来支持安卓应用做准备。除了右侧的数字小键盘区，主键盘区的数字键和相关符号键拥有同等作用。按Num Lock键一到两下进入鼠标控制状态，按任意一个非鼠标控制键即退出鼠标控制状态。注：小键盘在数字输入状态才能控制鼠标。
 0 按住左键、. 释放左键，可配合方向键拖拽；先按 Ctrl/Shift/Alt 再点鼠标键为带修饰键的点击；长按方向键会逐步加速。
+四，键盘布局
+自动识别：有数字小键盘的台式机走 numpad 布局；笔记本无小键盘时自动走 laptop 布局，也可手动指定：
+  python3 ./mousekey.py --layout laptop
+  python3 ./mousekey.py --layout numpad
+笔记本布局键位（主键区）：
+  7 8 9 为左上/上/右上，u o 为左/右，j k l 为左下/下/右下，
+  i 左键单击，h 右键单击，= 左键双击，
+  y 滚轮向上，n 滚轮向下，m 按住左键，, 释放左键（拖拽）；
+  开关除 NumLock 外，ScrollLock 也可切换（方便笔记本 Fn 组合）。
 三，后端
 自动按会话环境选择输入后端，也可手动指定：
   python3 ./mousekey.py --backend pynput          # X11，默认
@@ -38,7 +47,7 @@ SYN_REPORT=0x00
 REL_X=0x00; REL_Y=0x01; REL_WHEEL=0x08
 BTN_LEFT=0x110; BTN_RIGHT=0x111
 KEY_LEFTSHIFT=0x2a; KEY_LEFTCTRL=0x1d; KEY_LEFTALT=0x38; KEY_LEFTMETA=0x7d
-KEY_NUMLOCK=0x45
+KEY_NUMLOCK=0x45; KEY_SCROLLLOCK=0x46
 KEY_KP=dict(zip(range(0x52,0x5c), '0123456789'))  # KEY_KP0..9
 KEY_KPDOT=0x53; KEY_KPENTER=0x60; KEY_KPMINUS=0x4a
 KEY_KPPLUS=0x4e; KEY_KPSLASH=0x62; KEY_KPASTERISK=0x37
@@ -114,6 +123,22 @@ MOVE_VECTORS={
   '1':(-30,35), '2':(0,15), '3':(30,20),
 }
 
+#笔记本无小键盘：主键区字母键映射到逻辑鼠标键，值为对应的小键盘逻辑令牌
+LAPTOP_TOKEN={
+  '7':'7', '8':'8', '9':'9',
+  'u':'4', 'o':'6',
+  'j':'1', 'k':'2', 'l':'3',
+  'i':'5',          #左键单击
+  'h':'-',          #右键单击
+  '=':'+',          #左键双击
+  'y':'/',          #滚轮向上
+  'n':'*',          #滚轮向下
+  'm':'0',          #按住左键（拖拽开始）
+  ',':'.',          #释放左键（拖拽结束）
+}
+#笔记本上 NumLock 可能要 Fn 组合，额外允许 ScrollLock 当开关
+LAPTOP_TOGGLE='Key.scroll_lock'
+
 
 class Backend:
   #后端统一接口：鼠标动作、修饰键动作、事件监听
@@ -177,14 +202,15 @@ class EvdevBackend(Backend):
   #evdev 后端：X11/Wayland 通用，直接读 /dev/input 并用 uinput 注入
   KP_MAP = None
 
-  def __init__(self, device_path=None):
+  def __init__(self, device_path=None, require_keypad=True):
     import evdev
     from evdev import ecodes
     self.evdev = evdev
     self.ecodes = ecodes
-    self.device_path = device_path or self._find_device()
+    self.require_keypad = require_keypad
+    self.device_path = device_path or self._find_device(require_keypad)
     if not self.device_path:
-      raise RuntimeError('未找到带数字小键盘的输入设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
+      raise RuntimeError('未找到可用的键盘设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
     self.dev = evdev.InputDevice(self.device_path)
     self._grabbed = False
     self._mouse = None
@@ -206,24 +232,44 @@ class EvdevBackend(Backend):
     }
 
   @classmethod
-  def _find_device(cls):
+  def _find_device(cls, require_keypad=True):
     import glob
     candidates = []
-    by_id = glob.glob('/dev/input/by-id/*')
-    for link in by_id:
-      real = os.path.realpath(link)
-      try:
-        d = cls._probe(real)
-        if d: candidates.append(real)
-      except Exception:
-        pass
-    if not candidates:
-      for path in glob.glob('/dev/input/event*'):
+    paths = [os.path.realpath(p) for p in glob.glob('/dev/input/by-id/*')]
+    paths += glob.glob('/dev/input/event*')
+    seen = set(); uniq = []
+    for p in paths:
+      if p not in seen:
+        seen.add(p); uniq.append(p)
+    if require_keypad:
+      for p in uniq:
         try:
-          if cls._probe(path): candidates.append(path)
+          if cls._probe(p): candidates.append(p)
         except Exception:
           pass
-    return candidates[0] if candidates else None
+      return candidates[0] if candidates else None
+    #笔记本：先找带小键盘的，再找普通键盘
+    for p in uniq:
+      try:
+        if cls._probe(p): return p
+      except Exception:
+        pass
+    for p in uniq:
+      try:
+        if cls._probe_keyboard(p): return p
+      except Exception:
+        pass
+    return None
+
+  @staticmethod
+  def _probe_keyboard(path):
+    import evdev
+    d = evdev.InputDevice(path)
+    caps = d.capabilities().get(evdev.ecodes.EV_KEY, [])
+    ok = evdev.ecodes.KEY_Q in caps and evdev.ecodes.KEY_A in caps \
+       and evdev.ecodes.KEY_SPACE in caps
+    d.close()
+    return ok
 
   @staticmethod
   def _probe(path):
@@ -317,11 +363,12 @@ class CtypesEvdevBackend(Backend):
   #纯 ctypes 后端：只依赖标准库，直接读写 /dev/input 与 /dev/uinput，不碰 X
   KP_TOKEN = None
 
-  def __init__(self, device_path=None):
+  def __init__(self, device_path=None, require_keypad=True):
     self.EVENT_SIZE = ctypes.sizeof(input_event)
-    self.device_path = device_path or self._find_device()
+    self.require_keypad = require_keypad
+    self.device_path = device_path or self._find_device(require_keypad)
     if not self.device_path:
-      raise RuntimeError('未找到带数字小键盘的输入设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
+      raise RuntimeError('未找到可用的键盘设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
     self.fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
     self._grabbed = False
     self._mouse_fd = None
@@ -335,6 +382,18 @@ class CtypesEvdevBackend(Backend):
       KEY_KPPLUS:'+', KEY_KPSLASH:'/', KEY_KPASTERISK:'*',
       KEY_NUMLOCK:'Key.num_lock',
     })
+    #主键区可打印键：扫描码 -> 字符，供笔记本布局使用
+    self.PRINTABLE = {}
+    rows = [
+      (16, 'qwertyuiop'), (30, 'asdfghjkl'), (44, 'zxcvbnm'),
+    ]
+    for start, chars in rows:
+      for i, ch in enumerate(chars):
+        self.PRINTABLE[start + i] = ch
+    self.PRINTABLE.update({
+      2:'1', 3:'2', 4:'3', 5:'4', 6:'5', 7:'6', 8:'7', 9:'8', 10:'9', 11:'0',
+      12:'-', 13:'=', 51:',', 52:'.', 53:'/',
+    })
     self.MOD_CODE = {
       'alt': KEY_LEFTALT, 'ctrl': KEY_LEFTCTRL,
       'shift': KEY_LEFTSHIFT, 'cmd': KEY_LEFTMETA,
@@ -345,33 +404,61 @@ class CtypesEvdevBackend(Backend):
     return (direction << 30) | (size << 16) | (dev_type << 8) | nr
 
   @classmethod
-  def _has_keypad(cls, path):
-    EVIOCGRAB_DUMMY = None
+  def _read_key_bits(cls, path):
+    #返回设备 EV_KEY 位图，打不开或不支持返回 None
     try:
       fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
-      return False
+      return None
     try:
-      # EVIOCGBIT(EV_KEY, 256 字节的位图)
       req = cls._ioc(2, ord('E'), 0x20 + EV_KEY, 256)
       buf = (ctypes.c_ubyte * 256)()
       libc = ctypes.CDLL(None, use_errno=True)
       if libc.ioctl(fd, req, buf) < 0:
-        return False
-      return bool(buf[0x52 >> 3] & (1 << (0x52 & 7))) and \
-             bool(buf[0x5b >> 3] & (1 << (0x5b & 7)))
+        return None
+      return bytearray(buf)
     finally:
       os.close(fd)
 
+  @staticmethod
+  def _bit(buf, code):
+    return bool(buf[code >> 3] & (1 << (code & 7)))
+
   @classmethod
-  def _find_device(cls):
-    for path in sorted(glob.glob('/dev/input/by-id/*')):
-      real = os.path.realpath(path)
-      if cls._has_keypad(real):
-        return real
-    for path in sorted(glob.glob('/dev/input/event*')):
-      if cls._has_keypad(path):
-        return path
+  def _has_keypad(cls, path):
+    buf = cls._read_key_bits(path)
+    if buf is None:
+      return False
+    return cls._bit(buf, 0x52) and cls._bit(buf, 0x5b)
+
+  @classmethod
+  def _is_keyboard(cls, path):
+    #普通键盘：同时具备 Q(16)、A(30)、空格(57)
+    buf = cls._read_key_bits(path)
+    if buf is None:
+      return False
+    return cls._bit(buf, 16) and cls._bit(buf, 30) and cls._bit(buf, 57)
+
+  @classmethod
+  def _find_device(cls, require_keypad=True):
+    paths = [os.path.realpath(p) for p in sorted(glob.glob('/dev/input/by-id/*'))]
+    paths += sorted(glob.glob('/dev/input/event*'))
+    seen = set(); uniq = []
+    for p in paths:
+      if p not in seen:
+        seen.add(p); uniq.append(p)
+    if require_keypad:
+      for p in uniq:
+        if cls._has_keypad(p):
+          return p
+      return None
+    #笔记本：优先小键盘，其次普通键盘
+    for p in uniq:
+      if cls._has_keypad(p):
+        return p
+    for p in uniq:
+      if cls._is_keyboard(p):
+        return p
     return None
 
   def set_grab(self, grab):
@@ -478,15 +565,21 @@ class CtypesEvdevBackend(Backend):
         continue
       token = self.KP_TOKEN.get(ev.code)
       if token is None:
-        token = 'Key.code%d' % ev.code
+        token = self.PRINTABLE.get(ev.code)
+      if token is None:
+        if ev.code == KEY_SCROLLLOCK:
+          token = 'Key.scroll_lock'
+        else:
+          token = 'Key.code%d' % ev.code
       if ev.value in (1, 0):
         dispatch(token, ev.value == 1)
 
 
 class Controller:
   #业务控制器：模式、修饰键、加速，全部只依赖后端接口
-  def __init__(self, backend):
+  def __init__(self, backend, layout='numpad'):
     self.backend = backend
+    self.layout = layout          # numpad / laptop
     self.mode = 0                 # 0 关闭 / 1 鼠标模式
     self.held_modifiers = []
     self.last_move_key = ''
@@ -504,7 +597,7 @@ class Controller:
       if self.mode == 1 and name not in self.held_modifiers:
         self.backend.key_press(name)
         self.held_modifiers.append(name)
-    if token == 'Key.num_lock':
+    if token == 'Key.num_lock' or (self.layout == 'laptop' and token == LAPTOP_TOGGLE):
       if self.mode == 1:
         self.mode = 0
         self.release_modifiers()
@@ -562,7 +655,11 @@ class Controller:
   def dispatch(self, token, pressed):
     if not pressed:
       return
-    if token in MOD_TOKENS or token == 'Key.num_lock':
+    #笔记本布局先把物理键翻译成逻辑令牌
+    if self.layout == 'laptop' and token in LAPTOP_TOKEN:
+      token = LAPTOP_TOKEN[token]
+    if token in MOD_TOKENS or token == 'Key.num_lock' or \
+       (self.layout == 'laptop' and token == LAPTOP_TOGGLE):
       self.handle_special(token)
     else:
       self.handle_key(token)
@@ -617,13 +714,29 @@ def have_module(name):
 
 def choose_backend(argv):
   backend_name = None
+  layout = None
   device_path = os.environ.get('MOUSEKEY_DEVICE')
+  if not layout:
+    layout = os.environ.get('MOUSEKEY_LAYOUT')
   if '--backend' in argv:
     i = argv.index('--backend')
     backend_name = argv[i + 1]
   if '--device' in argv:
     i = argv.index('--device')
     device_path = argv[i + 1]
+  if '--layout' in argv:
+    i = argv.index('--layout')
+    layout = argv[i + 1]
+
+  #自动判断：先看系统里有没有带小键盘的设备，没有就按笔记本布局
+  if layout is None:
+    if device_path:
+      layout = 'numpad'
+    elif CtypesEvdevBackend._find_device(True) is not None:
+      layout = 'numpad'
+    else:
+      layout = 'laptop'
+  require_keypad = (layout == 'numpad')
 
   if backend_name is None:
     if os.environ.get('XDG_SESSION_TYPE') == 'wayland' and have_module('evdev'):
@@ -636,19 +749,19 @@ def choose_backend(argv):
       backend_name = 'ctypes'  #零依赖兜底，只需要内核设备权限
 
   if backend_name == 'pynput':
-    return PynputBackend()
+    return PynputBackend(), layout
   if backend_name == 'evdev':
     if have_module('evdev'):
-      return EvdevBackend(device_path)
-    return CtypesEvdevBackend(device_path)
+      return EvdevBackend(device_path, require_keypad), layout
+    return CtypesEvdevBackend(device_path, require_keypad), layout
   if backend_name == 'ctypes':
-    return CtypesEvdevBackend(device_path)
+    return CtypesEvdevBackend(device_path, require_keypad), layout
   raise RuntimeError('未知后端：%s（可选 pynput / evdev / ctypes）' % backend_name)
 
 
 #启动
 if __name__ == '__main__':
   jianchaYL()
-  backend = choose_backend(sys.argv)
-  ctl = Controller(backend)
+  backend, layout = choose_backend(sys.argv)
+  ctl = Controller(backend, layout)
   backend.listen(ctl.dispatch)
