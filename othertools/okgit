@@ -60,8 +60,8 @@ pyfile
 }
 
 case "$0" in
-	*/fastgit|bin/*) ;;
-	*) [ "$(id -u)" = 0 ] && cp "$0" /bin/fastgit && chmod +x /bin/fastgit ;;
+	*/okgit|bin/*) ;;
+	*) [ "$(id -u)" = 0 ] && cp "$0" /bin/okgit && chmod +x /bin/okgit ;;
 esac
 
 cnf "$1" || exit 1
