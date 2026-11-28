@@ -167,6 +167,7 @@ class PynputBackend(Backend):
                'pgup': self.Key.page_up, 'pgdn': self.Key.page_down,
                'up': self.Key.up, 'down': self.Key.down,
                'left': self.Key.left, 'right': self.Key.right}
+    special.update({'f%d' % i: getattr(self.Key, 'f%d' % i) for i in range(1, 13)})
     mod_keys = {'ctrl': self.Key.ctrl, 'alt': self.Key.alt, 'meta': self.Key.cmd}
     if token in mod_keys:
       key_obj = mod_keys[token]
@@ -632,6 +633,8 @@ class CtypesEvdevBackend(Backend):
       'home': 102, 'pgup': 104, 'pgdn': 109, 'end': 107,
       'up': 103, 'left': 105, 'right': 106, 'down': 108,
     }
+    #F1-F12 扫描码 59..70
+    self.CONTROL_SCAN.update({'f%d' % i: 58 + i for i in range(1, 13)})
     self.MOD_SCAN = {'ctrl': 29, 'alt': 56, 'meta': 125}
 
   def _open_type_device(self):
@@ -940,6 +943,8 @@ button.kb { height:46px; border:1px solid #2a3345; border-radius:10px; backgroun
 button.kb:active, button.kb.hold { background:#2f4a7a; border-color:#5b82c0; }
 button.kb.wide { grid-column:span 3; }
 #kbshift.on { background:#2f4a7a; border-color:#5b82c0; }
+.frow { grid-column:1/-1; display:flex; gap:5px; }
+.frow .kb { flex:1; height:40px; font-size:13px; }
 </style>
 </head>
 <body>
@@ -968,6 +973,15 @@ button.kb.wide { grid-column:span 3; }
 </div>
 
 <div class="pad kbpad" id="pad2">
+<div class="frow">
+  <button class="kb" data-k="f1">F1</button><button class="kb" data-k="f2">F2</button>
+  <button class="kb" data-k="f3">F3</button><button class="kb" data-k="f4">F4</button>
+  <button class="kb" data-k="f5">F5</button><button class="kb" data-k="f6">F6</button>
+  <button class="kb" data-k="f7">F7</button><button class="kb" data-k="f8">F8</button>
+  <button class="kb" data-k="f9">F9</button><button class="kb" data-k="f10">F10</button>
+  <button class="kb" data-k="f11">F11</button><button class="kb" data-k="f12">F12</button>
+</div>
+
   <button class="kb" data-k="esc">Esc</button>
   <button class="kb" data-k="ctrl">Ctrl</button>
   <button class="kb" data-k="alt">Alt</button>
@@ -1178,7 +1192,9 @@ def make_web_handler(ctl):
         if len(key) != 1 and key not in (
             'enter', 'backspace', 'tab', 'space',
             'ctrl', 'alt', 'meta', 'esc', 'del',
-            'home', 'end', 'pgup', 'pgdn', 'up', 'down', 'left', 'right'):
+            'home', 'end', 'pgup', 'pgdn', 'up', 'down', 'left', 'right',
+            'f1', 'f2', 'f3', 'f4', 'f5', 'f6',
+            'f7', 'f8', 'f9', 'f10', 'f11', 'f12'):
           self._json({'ok': False, 'error': '不支持的按键: %s' % key}, 400)
           return
         try:
