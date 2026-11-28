@@ -759,9 +759,270 @@ def choose_backend(argv):
   raise RuntimeError('未知后端：%s（可选 pynput / evdev / ctypes）' % backend_name)
 
 
-#启动
-if __name__ == '__main__':
+# ========== 手机远程模式（同一程序内的 web 入口） ==========
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PAGE = '''<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>鼠标远程</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+body { background:#0f1115; color:#e6e8eb; font-family:system-ui,sans-serif;
+       min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:14px; }
+h1 { font-size:16px; font-weight:600; margin:6px 0 14px; color:#9fb4d8; }
+.pad { width:100%; max-width:420px; display:grid; grid-template-columns:repeat(3,1fr); gap:10px; }
+button { height:64px; border:1px solid #2a3345; border-radius:14px; background:#1b2230;
+         color:#e6e8eb; font-size:20px; font-weight:600; touch-action:none; user-select:none; }
+button:active, button.hold { background:#2f4a7a; border-color:#5b82c0; }
+button.wide { grid-column:span 2; }
+button.fn { height:48px; font-size:15px; background:#171d28; color:#9fb4d8; }
+#status { margin-top:12px; font-size:13px; color:#7d8aa0; min-height:18px; }
+</style>
+</head>
+<body>
+<h1>欧侃鼠标远程 · 数字键盘</h1>
+<div class="pad">
+  <button class="fn" data-k="/" data-repeat="1">/ 轮上</button>
+  <button class="fn" data-k="*" data-repeat="1">* 轮下</button>
+  <button class="fn" data-k="-" data-repeat="0">- 右键</button>
+  <button data-k="7" data-repeat="1">7</button>
+  <button data-k="8" data-repeat="1">8</button>
+  <button data-k="9" data-repeat="1">9</button>
+  <button data-k="4" data-repeat="1">4</button>
+  <button data-k="5" data-repeat="0">5 单击</button>
+  <button data-k="6" data-repeat="1">6</button>
+  <button data-k="1" data-repeat="1">1</button>
+  <button data-k="2" data-repeat="1">2</button>
+  <button data-k="3" data-repeat="1">3</button>
+  <button class="wide" data-k="0" data-repeat="0">0 按住左键</button>
+  <button data-k="." data-repeat="0">. 释放</button>
+  <button class="fn" data-k="+" data-repeat="0">+ 双击</button>
+</div>
+<div id="status"></div>
+<script>
+const statusEl=document.getElementById('status');
+let timer=null;
+async function send(k){
+  try{
+    const r=await fetch('/action?key='+encodeURIComponent(k),{method:'POST'});
+    const d=await r.json();
+    statusEl.textContent=d.ok?('已发送: '+k):('错误: '+d.error);
+  }catch(e){statusEl.textContent='连接失败';}
+}
+function start(btn){
+  const k=btn.dataset.k; btn.classList.add('hold'); send(k);
+  if(btn.dataset.repeat==='1'){clearInterval(timer);timer=setInterval(()=>send(k),130);}
+}
+function stop(btn){btn.classList.remove('hold');clearInterval(timer);timer=null;}
+document.querySelectorAll('button').forEach(btn=>{
+  btn.addEventListener('touchstart',e=>{e.preventDefault();start(btn);},{passive:false});
+  btn.addEventListener('touchend',e=>{e.preventDefault();stop(btn);},{passive:false});
+  btn.addEventListener('touchcancel',()=>stop(btn));
+  btn.addEventListener('mousedown',()=>start(btn));
+  btn.addEventListener('mouseup',()=>stop(btn));
+  btn.addEventListener('mouseleave',()=>stop(btn));
+});
+</script>
+</body>
+</html>'''
+
+REMOTE_KEYS = set(MOVE_VECTORS) | {'5', '-', '+', '/', '*', '0', '.'}
+
+
+def make_web_handler(ctl):
+  class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+      pass
+
+    def _json(self, obj, code=200):
+      body = json.dumps(obj, ensure_ascii=False).encode()
+      self.send_response(code)
+      self.send_header('Content-Type', 'application/json; charset=utf-8')
+      self.send_header('Content-Length', str(len(body)))
+      self.end_headers()
+      self.wfile.write(body)
+
+    def do_GET(self):
+      if self.path.split('?')[0] == '/':
+        body = PAGE.encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+      else:
+        self._json({'ok': False, 'error': 'not found'}, 404)
+
+    def do_POST(self):
+      from urllib.parse import urlparse, parse_qs
+      if self.path.split('?')[0] != '/action':
+        self._json({'ok': False, 'error': 'not found'}, 404)
+        return
+      key = (parse_qs(urlparse(self.path).query).get('key') or [''])[0]
+      if key not in REMOTE_KEYS:
+        self._json({'ok': False, 'error': '不支持的按键: %s' % key}, 400)
+        return
+      ctl.handle_key(key)
+      self._json({'ok': True, 'key': key})
+
+  return Handler
+
+
+def run_remote(port):
+  try:
+    backend = CtypesEvdevBackend(os.environ.get('MOUSEKEY_DEVICE'),
+                                 require_keypad=False)
+    name = 'ctypes'
+  except Exception as e:
+    print('ctypes 后端不可用（%s），尝试 pynput' % e)
+    backend = PynputBackend()
+    name = 'pynput'
+  ctl = Controller(backend, 'numpad')
+  ctl.mode = 1
+  server = ThreadingHTTPServer(('0.0.0.0', port), make_web_handler(ctl))
+  print('鼠标远程已启动，后端 %s，监听 0.0.0.0:%d' % (name, port))
+  try:
+    server.serve_forever()
+  except KeyboardInterrupt:
+    pass
+  finally:
+    server.server_close()
+
+
+# ========== 安装：桌面自启 + 远程服务一次配齐 ==========
+INSTALL_DIR = '/usr/share/ok-mousekey'
+SYSTEMD_UNIT = '''[Unit]
+Description=OK Mouse Remote (phone keypad web service)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %s/mousekey.py remote
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+''' % INSTALL_DIR
+
+SYSV_SCRIPT = '''#!/bin/bash
+### BEGIN INIT INFO
+# Provides:          mouseremote
+# Required-Start:    $network $local_fs
+# Required-Stop:     $network
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: OK Mouse Remote
+### END INIT INFO
+DAEMON=/usr/bin/python3
+ARGS="%s/mousekey.py remote"
+PIDFILE=/var/run/mouseremote.pid
+case "$1" in
+  start) echo "Starting mouseremote"
+    start-stop-daemon --start --background --make-pidfile --pidfile "$PIDFILE" \\
+      --exec "$DAEMON" -- $ARGS ;;
+  stop) echo "Stopping mouseremote"
+    start-stop-daemon --stop --pidfile "$PIDFILE" --retry 5; rm -f "$PIDFILE" ;;
+  restart) $0 stop; sleep 1; $0 start ;;
+  status) status_of_proc -p "$PIDFILE" "$DAEMON" mouseremote ;;
+  *) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac
+exit 0
+''' % INSTALL_DIR
+
+
+def sh(cmd):
+  print('+ ' + cmd)
+  return os.system(cmd)
+
+
+def have(cmd):
+  return any(os.access(os.path.join(p, cmd), os.X_OK)
+             for p in os.environ.get('PATH', '/usr/bin:/bin').split(':'))
+
+
+def open_firewall():
+  sh('iptables -C INPUT -p tcp --dport 3062 -j ACCEPT 2>/dev/null || '
+     'iptables -I INPUT 1 -p tcp --dport 3062 -j ACCEPT')
+  rules = '/etc/network/iptables.up.rules'
+  if os.path.isfile(rules) and '--dport 3062' not in open(rules).read():
+    sh('cp %s %s.bak' % (rules, rules))
+    awk = ("awk 'BEGIN{f=0} /^\\*filter/{f=1} f&&!done&&/DROP/{print "
+           "\"-A INPUT -p tcp --dport 3062 -j ACCEPT\"; done=1} {print}'")
+    sh('%s %s > %s.new && mv %s.new %s' % (awk, rules, rules, rules, rules))
+
+
+def install_all():
+  # 本机键盘部分：沿用原有桌面自启脚本
+  with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as t:
+    t.write(anzhuang_sh)
+    setup_sh = t.name
+  sh('bash %s' % setup_sh)
+  try:
+    os.unlink(setup_sh)
+  except FileNotFoundError:
+    pass  # anzhuang_sh 自带 rm -f $0，可能已自行删除
+  # 远程部分：单文件复制 + 服务
+  sh('mkdir -p %s' % INSTALL_DIR)
+  sh('cp %s %s/mousekey.py' % (os.path.abspath(__file__), INSTALL_DIR))
+  open_firewall()
+  if have('systemctl') and os.path.isdir('/run/systemd/system'):
+    with open('/etc/systemd/system/mouseremote.service', 'w') as f:
+      f.write(SYSTEMD_UNIT)
+    sh('systemctl daemon-reload')
+    sh('systemctl enable mouseremote')
+    sh('systemctl restart mouseremote')
+  else:
+    p = '/etc/init.d/mouseremote'
+    with open(p, 'w') as f:
+      f.write(SYSV_SCRIPT)
+    sh('chmod 755 %s' % p)
+    if have('update-rc.d'):
+      sh('update-rc.d mouseremote defaults')
+    elif have('chkconfig'):
+      sh('chkconfig --add mouseremote')
+    sh('%s restart' % p)
+  print('安装完成：桌面自启 + 远程服务均已配置')
+
+
+def remove_all():
+  if os.path.exists('/etc/systemd/system/mouseremote.service'):
+    sh('systemctl disable --now mouseremote')
+    sh('rm -f /etc/systemd/system/mouseremote.service')
+    sh('systemctl daemon-reload')
+  if os.path.exists('/etc/init.d/mouseremote'):
+    sh('/etc/init.d/mouseremote stop || true')
+    if have('update-rc.d'):
+      sh('update-rc.d -f mouseremote remove')
+    elif have('chkconfig'):
+      sh('chkconfig --del mouseremote')
+    sh('rm -f /etc/init.d/mouseremote')
+  print('远程服务已移除（程序文件保留）')
+
+
+# ========== 统一入口 ==========
+def main():
+  args = sys.argv[1:]
+  if args and args[0] in ('setup', 'install'):
+    install_all()
+    return
+  if args and args[0] == 'remove':
+    remove_all()
+    return
+  if args and args[0] == 'remote':
+    port = int(args[1]) if len(args) > 1 and args[1].isdigit() else 3062
+    run_remote(port)
+    return
+  # 默认：本机键盘模式
   jianchaYL()
   backend, layout = choose_backend(sys.argv)
   ctl = Controller(backend, layout)
   backend.listen(ctl.dispatch)
+
+
+if __name__ == '__main__':
+  main()
