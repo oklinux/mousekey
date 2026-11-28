@@ -157,13 +157,31 @@ class PynputBackend(Backend):
   def key_release(self, name): self.kbd.release(self._mod_map[name])
 
   def type_char(self, token):
-    #pynput 直接按字符注入，特殊键名映射到 Key
+    #pynput 直接按字符注入，特殊键名映射到 Key；修饰键锁定支持组合
+    if not hasattr(self, '_latch'):
+      self._latch = []
     special = {'enter': self.Key.enter, 'backspace': self.Key.backspace,
-               'space': self.Key.space, 'tab': self.Key.tab}
-    if token in special:
-      self.kbd.press(special[token]); self.kbd.release(special[token])
-    else:
-      self.kbd.press(token); self.kbd.release(token)
+               'space': self.Key.space, 'tab': self.Key.tab,
+               'esc': self.Key.esc, 'del': self.Key.delete,
+               'home': self.Key.home, 'end': self.Key.end,
+               'pgup': self.Key.page_up, 'pgdn': self.Key.page_down,
+               'up': self.Key.up, 'down': self.Key.down,
+               'left': self.Key.left, 'right': self.Key.right}
+    mod_keys = {'ctrl': self.Key.ctrl, 'alt': self.Key.alt, 'meta': self.Key.cmd}
+    if token in mod_keys:
+      key_obj = mod_keys[token]
+      if key_obj in self._latch:
+        self._latch.remove(key_obj)
+      else:
+        self._latch.append(key_obj)
+      return
+    target = special.get(token, token)
+    for m in self._latch:
+      self.kbd.press(m)
+    self.kbd.press(target); self.kbd.release(target)
+    for m in reversed(self._latch):
+      self.kbd.release(m)
+    self._latch = []
 
   def _token(self, key):
     #字符键返回字符本身，特殊键返回 'Key.xxx' 形式
@@ -342,11 +360,23 @@ class EvdevBackend(Backend):
     from evdev import UInput
     e = self.ecodes
     if not hasattr(self, '_typeboard'):
-      caps = {e.EV_KEY: list(range(1, 84))}
+      caps = {e.EV_KEY: list(range(1, 126))}
       self._typeboard = UInput(caps, name='mousekey-typeboard')
+      self._latch = []
     ui = self._typeboard
     special = {'enter': e.KEY_ENTER, 'backspace': e.KEY_BACKSPACE, 'tab': e.KEY_TAB,
-               'space': e.KEY_SPACE}
+               'space': e.KEY_SPACE, 'esc': e.KEY_ESC, 'del': e.KEY_DELETE,
+               'home': e.KEY_HOME, 'end': e.KEY_END, 'pgup': e.KEY_PAGEUP,
+               'pgdn': e.KEY_PAGEDOWN, 'up': e.KEY_UP, 'down': e.KEY_DOWN,
+               'left': e.KEY_LEFT, 'right': e.KEY_RIGHT}
+    mod_keys = {'ctrl': e.KEY_LEFTCTRL, 'alt': e.KEY_LEFTALT, 'meta': e.KEY_LEFTMETA}
+    if token in mod_keys:
+      code = mod_keys[token]
+      if code in self._latch:
+        self._latch.remove(code)
+      else:
+        self._latch.append(code)
+      return
     if token in special:
       code = special[token]
     elif len(token) == 1:
@@ -357,12 +387,17 @@ class EvdevBackend(Backend):
     else:
       raise ValueError('不支持的令牌: %s' % token)
     need_shift = token.isupper() or token in '!@#$%^&*()_+{}|:"~<>?'
+    for m in self._latch:
+      ui.write(e.EV_KEY, m, 1)
     if need_shift:
       ui.write(e.EV_KEY, e.KEY_LEFTSHIFT, 1)
     ui.write(e.EV_KEY, code, 1)
     ui.write(e.EV_KEY, code, 0)
     if need_shift:
       ui.write(e.EV_KEY, e.KEY_LEFTSHIFT, 0)
+    for m in reversed(self._latch):
+      ui.write(e.EV_KEY, m, 0)
+    self._latch = []
     ui.syn()
 
   def listen(self, dispatch):
@@ -591,30 +626,64 @@ class CtypesEvdevBackend(Backend):
     assert len(shifted) == len(bases), (len(shifted), len(bases))
     self.SHIFTED_SCAN = dict(zip(shifted, [self.CHAR_SCAN[b] for b in bases]))
     self.SPECIAL_SCAN = {'enter': 28, 'backspace': 14, 'tab': 15, 'space': 57}
+    #控制键与方向键（linux/input-event-codes.h）
+    self.CONTROL_SCAN = {
+      'esc': 1, 'del': 113,
+      'home': 102, 'pgup': 104, 'pgdn': 109, 'end': 107,
+      'up': 103, 'left': 105, 'right': 106, 'down': 108,
+    }
+    self.MOD_SCAN = {'ctrl': 29, 'alt': 56, 'meta': 125}
 
   def _open_type_device(self):
     if getattr(self, '_type_fd', None) is not None:
       return
     self._build_scan_maps()
+    self._latch = []  #待组合的修饰键扫描码
     bits = sorted(set(self.CHAR_SCAN.values()) |
                   set(self.SPECIAL_SCAN.values()) |
+                  set(self.CONTROL_SCAN.values()) |
+                  set(self.MOD_SCAN.values()) |
                   {42, 54})  # 左右 shift
     self._type_fd = self._create_uinput('mousekey-typeboard', bits, [])
 
   def _raw_key(self, code, down):
     self._emit(self._type_fd, EV_KEY, code, 1 if down else 0)
 
+  def _with_mods(self, emit_key):
+    #先按下已锁定的修饰键，发完主键再统一释放
+    for code in self._latch:
+      self._raw_key(code, True)
+    emit_key()
+    for code in reversed(self._latch):
+      self._raw_key(code, False)
+    self._latch = []
+
   def type_char(self, token):
     self._open_type_device()
+    #修饰键：点一下锁定，再点取消，配合下一个按键自动释放
+    if token in self.MOD_SCAN:
+      code = self.MOD_SCAN[token]
+      if code in self._latch:
+        self._latch.remove(code)
+      else:
+        self._latch.append(code)
+      return list(self.MOD_SCAN.keys())[list(self.MOD_SCAN.values()).index(code)]
+    if token in self.CONTROL_SCAN:
+      code = self.CONTROL_SCAN[token]
+      self._with_mods(lambda: (self._raw_key(code, True), self._raw_key(code, False)))
+      return
     if token in self.SPECIAL_SCAN:
-      self._raw_key(self.SPECIAL_SCAN[token], True)
-      self._raw_key(self.SPECIAL_SCAN[token], False)
+      code = self.SPECIAL_SCAN[token]
+      self._with_mods(lambda: (self._raw_key(code, True), self._raw_key(code, False)))
       return
     if token in self.SHIFTED_SCAN:
-      self._raw_key(42, True)
-      self._raw_key(self.SHIFTED_SCAN[token], True)
-      self._raw_key(self.SHIFTED_SCAN[token], False)
-      self._raw_key(42, False)
+      code = self.SHIFTED_SCAN[token]
+      def emit_shift():
+        self._raw_key(42, True)
+        self._raw_key(code, True)
+        self._raw_key(code, False)
+        self._raw_key(42, False)
+      self._with_mods(emit_shift)
       return
     upper = False
     if token not in self.CHAR_SCAN:
@@ -625,13 +694,14 @@ class CtypesEvdevBackend(Backend):
         raise ValueError('不支持的字符: %s' % token)
     code = self.CHAR_SCAN[token]
     if upper:
-      self._raw_key(42, True)
-      self._raw_key(code, True)
-      self._raw_key(code, False)
-      self._raw_key(42, False)
+      def emit_upper():
+        self._raw_key(42, True)
+        self._raw_key(code, True)
+        self._raw_key(code, False)
+        self._raw_key(42, False)
+      self._with_mods(emit_upper)
     else:
-      self._raw_key(code, True)
-      self._raw_key(code, False)
+      self._with_mods(lambda: (self._raw_key(code, True), self._raw_key(code, False)))
 
   def listen(self, dispatch):
     #阻塞读取，每次按 input_event 大小取一条
@@ -898,6 +968,19 @@ button.kb.wide { grid-column:span 3; }
 </div>
 
 <div class="pad kbpad" id="pad2">
+  <button class="kb" data-k="esc">Esc</button>
+  <button class="kb" data-k="ctrl">Ctrl</button>
+  <button class="kb" data-k="alt">Alt</button>
+  <button class="kb" data-k="del">Del</button>
+  <button class="kb" data-k="home">Home</button>
+  <button class="kb" data-k="pgup">PgUp</button>
+  <button class="kb" data-k="pgdn">PgDn</button>
+  <button class="kb" data-k="end">End</button>
+  <button class="kb" data-k="up">↑</button>
+  <button class="kb" data-k="left">←</button>
+  <button class="kb" data-k="down">↓</button>
+  <button class="kb" data-k="right">→</button>
+
   <button class="kb" data-k="1">1</button><button class="kb" data-k="2">2</button>
   <button class="kb" data-k="3">3</button><button class="kb" data-k="4">4</button>
   <button class="kb" data-k="5">5</button><button class="kb" data-k="6">6</button>
@@ -989,6 +1072,7 @@ document.querySelectorAll('#pad2 button.kb').forEach(btn=>{
     e.preventDefault();
     const k=btn.dataset.k;
     if(k==='shift'){toggleShift();return;}
+    if(k==='ctrl'||k==='alt'||k==='meta'){btn.classList.toggle('on');}
     btn.classList.add('hold');
     let out=k;
     if(kbShift && k.length===1){out=SHIFT_MAP[k]||k.toUpperCase();}
@@ -1091,7 +1175,10 @@ def make_web_handler(ctl):
       if path == '/type':
         #键盘标签：远程输入字符
         key = (parse_qs(urlparse(self.path).query).get('key') or [''])[0]
-        if len(key) != 1 and key not in ('enter', 'backspace', 'tab', 'space'):
+        if len(key) != 1 and key not in (
+            'enter', 'backspace', 'tab', 'space',
+            'ctrl', 'alt', 'meta', 'esc', 'del',
+            'home', 'end', 'pgup', 'pgdn', 'up', 'down', 'left', 'right'):
           self._json({'ok': False, 'error': '不支持的按键: %s' % key}, 400)
           return
         try:
