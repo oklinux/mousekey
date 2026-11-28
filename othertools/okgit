@@ -1,31 +1,50 @@
 #!/bin/bash
+# okgit - 提交并推送（含凭据缓存；无图形界面也能安全运行）
+# 用法: okgit [remote]      remote 默认 origin
 
 remote=$1
-[ -z $remote ]&& remote=origin
+[ -z "$remote" ] && remote=origin
+
+CREDFILE=~/.git-credentials
+
+have_cred() { [ -s "$CREDFILE" ]; }
 
 cnf() {
-if [ -f "$HONE/.gituserpass$1" ];then
-  . ~/.gituserpass$1
-else
-  echo Github User and Password?
-  read U P && [ -z "$P" ] && exit
-  if [ ! -z "$1" ]; then
-  echo "New Git Addresss:"
-  read g && [ -z "$g" ] && exit
-  git remote add $1 "$g" ;fi
-tee <<gitcnf>~/.gituserpass$1
+	f=~/.gituserpass$1
+	if [ -f "$f" ]; then
+		. "$f"
+		return 0
+	fi
+	# 已有全局凭据缓存，不再打扰用户
+	have_cred && return 0
+	echo "Git User and Password?"
+	read U P
+	[ -z "$P" ] && return 1
+	if [ -n "$1" ]; then
+		echo "New Git Address:"
+		read g
+		[ -z "$g" ] && return 1
+		if git remote | grep -qx "$1"; then
+			git remote set-url "$1" "$g"
+		else
+			git remote add "$1" "$g"
+		fi
+	fi
+	( umask 077; tee <<gitcnf >"$f"
 U=$U
 P=$P
 g=$g
 gitcnf
-fi
-export remote
+	)
+	return 0
 }
 
 pypass() {
-tee<<pyfile>/tmp/typ.py
+	[ -n "$DISPLAY" ] || return 1
+	python3 -c "import pynput" 2>/dev/null || return 1
+	tee <<pyfile >/tmp/typ.py
 #!/usr/bin/python3
-import os,sys,	time
+import os,sys,time
 from pynput.keyboard import Key,Controller
 jp=Controller()
 time.sleep(4)
@@ -37,19 +56,20 @@ jp.type('$P')
 jp.press(Key.enter)
 jp.release(Key.enter)
 pyfile
-python3 /tmp/typ.py &
+	python3 /tmp/typ.py &
 }
-case "$0$1" in
-lfastget|bin/*) ;;
-*) if [ $(id -u) == 0 ];then
-cp "$0" /bin/fastgit && chmod +x /bin/fastgit 
-fi ;;
+
+case "$0" in
+	*/fastgit|bin/*) ;;
+	*) [ "$(id -u)" = 0 ] && cp "$0" /bin/fastgit && chmod +x /bin/fastgit ;;
 esac
 
-#cnf "$1"
+cnf "$1" || exit 1
+
 echo 请输入更改摘要
 read jl
+[ -z "$jl" ] && echo "摘要为空，退出" && exit 1
 git status
-git commit -m "$jl"
+git commit -m "$jl" || exit 1
 git config --global credential.helper store
-git push -u $remote master
+git push -u "$remote" master
