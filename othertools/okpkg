@@ -209,8 +209,8 @@ gen_slack_desc() {
 	} >"$out"
 }
 
-# 安全检查：包内若含系统组件或重要库，判定该包不可用
-# 规则：顶层系统目录、核心 C 库/动态链接器、init/systemd、包管理器、内核模块等
+# 安全检查：包内若含系统组件、重要库或桌面环境（Qt/GTK/Xorg/Wayland/KDE/GNOME），
+# 判定该包不可用
 check_system_components() {
 	root=$1
 	hits=""
@@ -233,6 +233,39 @@ check_system_components() {
 		bin/bash|bin/sh|sbin/init|usr/bin/bash|usr/bin/sh|usr/sbin/init|\
 		usr/bin/systemd|bin/systemd|usr/bin/dpkg|usr/bin/apt|usr/bin/apt-*|\
 		usr/bin/dpkg-*|usr/bin/installpkg|sbin/installpkg)
+			hits="$hits $rel" ;;
+		# Qt
+		*/libQt*.so*|*/qt5/*|*/qt6/*|*/qt/plugins/*|\
+		*/libQt5Core*|*/libQt6Core*|*/libQt5Gui*|*/libQt6Gui*|\
+		*/libQt5Widgets*|*/libQt6Widgets*|*/libQt5Network*|*/libQt6Network*)
+			hits="$hits $rel" ;;
+		# GTK / GLib 系
+		*/libgtk-*.so*|*/libgdk-*.so*|*/libgdk_pixbuf*|*/libglib-*.so*|\
+		*/libgobject-*.so*|*/libgio-*.so*|*/libgmodule-*.so*|*/libpango*|\
+		*/libcairo*|*/libatk*|*/libgraphene*|*/gtk-2.0/*|*/gtk-3.0/*|*/gtk-4.0/*)
+			hits="$hits $rel" ;;
+		# Xorg / X11
+		*/libX11*|*/libXext*|*/libXrender*|*/libXt*|*/libXtst*|\
+		*/libxcb*|*/libXau*|*/libXdmcp*|*/libXfixes*|*/libXcomposite*|\
+		*/libXdamage*|*/libXrandr*|*/libXi*|*/libXcursor*|*/libXinerama*|\
+		*/libGL.so*|*/libGLX*|*/libEGL*|*/libGLdispatch*|*/libGLU*|\
+		*/libxkbcommon*|*/xorg/*|*/X11/*|*/Xorg|*/Xwayland)
+			hits="$hits $rel" ;;
+		# Wayland
+		*/libwayland*|*/wayland/*)
+			hits="$hits $rel" ;;
+		# KDE / Plasma
+		*/libKF5*|*/libKF6*|*/libKDE*|*/libplasma*|*/libkwin*|\
+		*/kf5/*|*/kf6/*|*/plasma/*|*/startkde*|*/plasmashell*|*/kwin*|\
+		*/kde4/*|*/kde5/*|*/kde6/*)
+			hits="$hits $rel" ;;
+		# GNOME
+		*/libgnome*|*/libmutter*|*/libgjs*|*/libclutter*|\
+		*/gnome-shell*|*/gnome-session*|*/gnome-settings*|*/gnome/*|\
+		*/startgnome*|*/mutter*|*/gjs/*)
+			hits="$hits $rel" ;;
+		# D-Bus / 其它桌面基础设施
+		*/libdbus-*|*/dbus-1/*)
 			hits="$hits $rel" ;;
 		esac
 	done < <(find "$root" -type f -o -type l)
