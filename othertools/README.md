@@ -1,0 +1,266 @@
+# othertools
+
+日常运维中积累的一组独立小工具，以 Bash 为主，另有一个 Python 服务。每个脚本可单独拷贝使用，互不依赖；多数脚本首次运行会自行安装到 `/bin`、`/etc/init.d` 并生成 systemd 服务。
+
+## 工具一览
+
+| 工具 | 语言 | 用途 |
+| --- | --- | --- |
+| okgnb | sh | GNB 组网：编译安装 opengnb，部署指引/节点并守护 |
+| okvpn | bash | PPTP VPN 客户端拨号与服务器配置 |
+| okddns-noip6 | bash | 每步（meibu）IPv6 DDNS，附带 IPv6 默认路由维护 |
+| okddns-oray | bash | 贝锐（花生壳）DDNS 更新 |
+| okwebip.py | python3 | 按账号记录客户机最新 IP 的 Web 服务 |
+| okapps | bash | apt 本地镜像与私有 deb 仓库构建、deb 打包改造 |
+| okpkg | bash | 在 Slackware 上转换安装 deb 包 |
+| okssh | bash | SSH 主机信息管理与自动输密码（含 scp/VNC 辅助） |
+| okvncs | bash | VNC/xrdp 远程桌面部署，配合 frp 暴露端口 |
+| okautorun | bash | 通用开机自启：执行 `/etc/okautorun` 中的命令 |
+| okgit | bash | 一键提交并推送，带凭据缓存 |
+| okqn | bash | 基于 qshell 的七牛云存储同步与静态索引生成 |
+| qq-auto | bash | Wine 环境下 QQ 自动登录 |
+
+---
+
+## 网络与组网
+
+### okgnb
+
+自动 clone `gnbdev/opengnb` 并编译安装，随后根据本机编号生成配置并以后台进程方式运行 GNB。
+
+```bash
+sudo ./okgnb                      # 安装并进入交互配置
+sudo ./okgnb 2 11111111 2000      # 本机号 2、密码、起始 ID 2000，快速组网
+```
+
+其它命令：
+
+```bash
+okgnb start          # 启动
+okgnb stop           # 停止（pkill index-gnb / lite-gnb）
+okgnb restart        # 重启
+okgnb index          # 重建节点索引文件 /etc/okgnb.index
+okgnb rmindex        # 删除索引
+okgnb upnp           # 配置 UPnP 映射
+okgnb rmlite         # 清除本机 ID 配置
+okgnb remove         # 停止并卸载服务
+```
+
+内置服务器地址 `srvip=47.236.139.20`，默认二进制选择 `Linux_x86_64`，脚本内留有 FreeBSD、macOS、OpenBSD 等选项可改。
+
+### okvpn
+
+PPTP 拨号工具，同时支持客户端和服务器两种角色。无参数运行会交互式询问用户名、密码、服务器、是否设为默认路由，配置写入 `/etc/vpn-userscfg`，之后可用 `auto` 免输入拨号。
+
+```bash
+sudo ./okvpn                    # 交互式配置并拨号
+sudo okvpn auto                 # 按 /etc/vpn-userscfg 自动拨号
+sudo okvpn dns                  # 配置 VPN 侧 DNS
+sudo okvpn iptables             # 生成 PPTP 所需防火墙规则
+sudo okvpn defsrv               # 配置默认路由
+sudo okvpn srvuser <用户> <密码> # 服务器端添加账号（写 chap-secrets）
+```
+
+别名 `lro` 对应内置服务器 `101.36.228.59`。脚本末尾附有一份 Perl 版 pptpsetup 源码备用。
+
+### okddns-noip6
+
+守护循环，维护 IPv6 默认路由，并在全局 IPv6 地址变化时向每步（meibu）上报。
+
+```bash
+sudo ./okddns-noip6
+```
+
+配置文件 `/etc/noip.cnf`，字段：
+
+```bash
+addr=你的域名
+pass=密码
+```
+
+上报地址为 `http://v6.meibu.com/v6.asp?name=...&pwd=...`，地址未变化时不重复请求。
+
+### okddns-oray
+
+贝锐（花生壳）DDNS。先用 `nc` 探测目标地址 22 端口判断当前 IP 是否已经生效，未生效才调用更新接口，避免频繁请求。
+
+```bash
+sudo ./okddns-oray
+```
+
+配置文件按通配 `/etc/okddns-oray*.cnf` 加载，可同时放多个：
+
+```bash
+addr=你的域名
+user=用户名
+pass=密码
+```
+
+更新接口：`http://ddns.oray.com/ph/update?hostname=...`。
+
+### okwebip.py
+
+按账号记录最新访问 IP 的轻量 Web 服务，自带 systemd 部署和客户机上报脚本生成。
+
+```bash
+# 前台运行
+python3 okwebip.py
+
+# systemd 部署（默认端口 3099）
+sudo python3 okwebip.py install
+sudo python3 okwebip.py install --port 9399
+sudo python3 okwebip.py status
+sudo python3 okwebip.py uninstall
+
+# 生成客户机上报脚本
+python3 okwebip.py gen-client --account g2 --server http://47.236.139.20:3099
+```
+
+接口（后台前缀 `ADMIN_PATH`，默认 `address`）：
+
+- `GET /<ADMIN_PATH>/<账号>`：记录访问者自身 IP，覆盖旧值
+- `GET /<ADMIN_PATH>/<账号>?ipv6=240e:...`：同时记录上报的 IPv6
+- `GET /<ADMIN_PATH>/client/<账号>?server=<URL>`：下发该账号的上报脚本
+- `GET /<账号>`：纯文本返回最新 IP（优先 IPv6）
+
+---
+
+## 软件包与源
+
+### okapps
+
+apt 本地镜像、私有仓库构建和 deb 包改造的综合工具。首次运行生成 `/etc/okapps` 主配置（仓库名、镜像目录、发布服务器等），子命令如下：
+
+```bash
+okapps setup                 # 初始化环境
+okapps deb <包.deb>          # 按架构归类 deb 到仓库目录
+okapps tb                    # bind 挂载本地镜像，生成全套 deb/deb-src 源条目
+okapps down                  # 爬取 apt 仓库索引，生成下载脚本
+okapps look                  # 查看索引
+okapps build                 # 构建仓库（生成 apt 列表、签名、客户端安装脚本）
+okapps jicons                # 提取 deb 内图标
+okapps uos <包.deb>          # 改造为 UOS 应用格式（补 appid 等）
+okapps rebuild <包.deb>      # 解包重打（Electron 应用路径改造等）
+okapps relib                 # 合并 libs 仓库列表
+okapps n <名称> <版本> <架构> # 打包 NW.js 应用
+okapps e <名称> <版本> <架构> # 打包 Electron 应用，自动下载对应运行时
+okapps auto                  # 自动化执行
+okapps ftp                   # 上传相关操作
+```
+
+支持 amd64、i386、arm64、mips（loongson）、loongarch64 等架构归类；Electron/NW.js 的 mips64el 运行时使用华为云镜像。
+
+### okpkg
+
+在 Slackware 上安装 deb：`ar` 解包 deb，按 Slackware 布局重打成 txz，再调用 `installpkg`/`upgradepkg`。
+
+```bash
+okpkg <包名.deb>      # 转换并安装单个 deb
+okpkg xzdeb [参数]   # 爬 apt 仓库索引，生成 .down 下载脚本
+```
+
+配置文件 `/etc/okpkg.conf`（root 首次运行时自动从脚本中剥离生成）。只用于安装应用层软件，不替换系统组件。
+
+---
+
+## 远程与自动化
+
+### okssh
+
+管理常用 SSH 主机，配置存在 `~/.okssh/`。没有 sshpass 时用 pynput 模拟键盘自动输入密码。
+
+```bash
+okssh setup                      # 安装到 /bin 并尝试装 sshpass
+okssh add <名称> <主机> [端口]    # 添加主机
+okssh add <名称>                 # 按已有配置更新
+okssh edit <名称>                # 编辑主机配置
+okssh pass <名称>                # 调用该主机连接
+okssh v<名称>                    # VNC 连接辅助（krdc）
+```
+
+scp 封装：
+
+```bash
+okssh ul <名称> <本地路径>           # 上传
+okssh dl <名称> <远程路径> [本地路径] # 下载
+```
+
+### okvncs
+
+一键部署 VNC 远程桌面：创建 `vncuser`、生成 xstartup（全屏终端）、启动 vncserver，并通过 okfrp 暴露 5900/5800 端口；也支持 xrdp。
+
+```bash
+sudo ./okvncs              # 安装依赖并完整部署
+okvncs start               # 守护方式启动
+okvncs xrdp                # 安装配置 xrdp
+okvncs vncpw reset         # 重置 VNC 密码
+```
+
+VNC 密码文件 `/etc/okvnc.pass`，显示号从 50 起。部署时同时 frp 映射 22、5900、3389。
+
+### okautorun
+
+通用开机自启框架。安装后每次开机执行 `/etc/okautorun` 中的内容。
+
+```bash
+sudo ./okautorun                  # 安装服务
+okautorun edit                    # 编辑 /etc/okautorun
+okautorun start                   # 立即执行一次
+okautorun "<命令>"                # 追加一条自启命令
+```
+
+同时提供 SysV init 头和 systemd 服务，两类系统都能用。
+
+### okgit
+
+在当前仓库一键 `git add -A && git commit && git push`，凭据缓存到 `~/.git-credentials`，无图形界面也可运行。
+
+```bash
+okgit                # 提交并推送到 origin
+okgit github         # 推送到指定 remote
+```
+
+GitHub 推送须使用 PAT 或 SSH 密钥（账号密码已不支持），Gitee 仍可用密码；凭据按 remote 分别存在 `~/.gituserpass*`。
+
+### okqn
+
+基于 qshell 的七牛云同步工具。读取 `qn-*.conf` 配置（`name` 桶名、`dir` 本地目录、`title` 索引标题），生成 `/bin/okqn-<名称>` 独立实例并注册开机服务。
+
+```bash
+sudo ./okqn                 # 按 qnconf/qn-*.conf 生成各实例
+okqn-<名称> start           # 启动同步循环
+okqn-<名称> html            # 只生成静态 HTML 索引
+okqn-<名称> down            # 拉取/校验本地文件
+okqn-<名称> del             # 清理远端多余文件
+okqn-<名称> setup           # 重建 systemd 服务
+```
+
+同步使用 `qshell qupload2`，自动生成目录 `index.html`；对 iso/rpm/tgz/deb 等大文件设置下载类型；凌晨 3 点额外执行一次远端清理，删除本地已不存在的对象。
+
+### qq-auto
+
+Wine（或 CrossOver）环境下自动启动 QQ 并输入密码登录。
+
+```bash
+./qq-auto
+```
+
+首次运行生成 `~/.qq.pass` 模板，填入后再运行：
+
+```bash
+pp=QQ密码
+xx=850        # QQ 图标屏幕坐标 x
+yy=520        # 坐标 y
+ss=23         # 启动等待秒数
+```
+
+脚本自动查找 Wine 目录或 CrossOver 菜单中的 QQ，双击后用 pynput 输入密码并回车。
+
+---
+
+## 通用约定
+
+- 需要 root 的操作脚本内部会自动 sudo 提权，部分脚本首次运行会把自身拷贝到 `/bin`。
+- 服务类脚本同时生成 SysV init 脚本（`/etc/init.d/`）和 systemd unit（`/etc/systemd/system/`），在两类系统上均可部署。
+- 配置统一放在 `/etc` 或用户家目录的点文件中，脚本内不写死业务密码。
+- 依赖按工具不同主要为：`pynput`（Python3）、`sshpass`、`qshell`、`vnc4server`、`git`、`wine`，各脚本在 setup/install 时会尝试自行安装。
