@@ -163,12 +163,16 @@ class PynputBackend(Backend):
     special = {'enter': self.Key.enter, 'backspace': self.Key.backspace,
                'space': self.Key.space, 'tab': self.Key.tab,
                'esc': self.Key.esc, 'del': self.Key.delete,
+               'ins': getattr(self.Key, 'insert', None),
+               'menu': getattr(self.Key, 'menu', None),
                'home': self.Key.home, 'end': self.Key.end,
                'pgup': self.Key.page_up, 'pgdn': self.Key.page_down,
                'up': self.Key.up, 'down': self.Key.down,
                'left': self.Key.left, 'right': self.Key.right}
+    special = {k: v for k, v in special.items() if v is not None}
     special.update({'f%d' % i: getattr(self.Key, 'f%d' % i) for i in range(1, 13)})
-    mod_keys = {'ctrl': self.Key.ctrl, 'alt': self.Key.alt, 'meta': self.Key.cmd}
+    mod_keys = {'ctrl': self.Key.ctrl, 'shift': self.Key.shift,
+                'alt': self.Key.alt, 'meta': self.Key.cmd}
     if token in mod_keys:
       key_obj = mod_keys[token]
       if key_obj in self._latch:
@@ -361,7 +365,7 @@ class EvdevBackend(Backend):
     from evdev import UInput
     e = self.ecodes
     if not hasattr(self, '_typeboard'):
-      caps = {e.EV_KEY: list(range(1, 126))}
+      caps = {e.EV_KEY: list(range(1, 143))}
       self._typeboard = UInput(caps, name='mousekey-typeboard')
       self._latch = []
     ui = self._typeboard
@@ -370,7 +374,8 @@ class EvdevBackend(Backend):
                'home': e.KEY_HOME, 'end': e.KEY_END, 'pgup': e.KEY_PAGEUP,
                'pgdn': e.KEY_PAGEDOWN, 'up': e.KEY_UP, 'down': e.KEY_DOWN,
                'left': e.KEY_LEFT, 'right': e.KEY_RIGHT}
-    mod_keys = {'ctrl': e.KEY_LEFTCTRL, 'alt': e.KEY_LEFTALT, 'meta': e.KEY_LEFTMETA}
+    mod_keys = {'ctrl': e.KEY_LEFTCTRL, 'shift': e.KEY_LEFTSHIFT,
+                'alt': e.KEY_LEFTALT, 'meta': e.KEY_LEFTMETA}
     if token in mod_keys:
       code = mod_keys[token]
       if code in self._latch:
@@ -629,13 +634,13 @@ class CtypesEvdevBackend(Backend):
     self.SPECIAL_SCAN = {'enter': 28, 'backspace': 14, 'tab': 15, 'space': 57}
     #控制键与方向键（linux/input-event-codes.h）
     self.CONTROL_SCAN = {
-      'esc': 1, 'del': 113,
+      'esc': 1, 'del': 113, 'ins': 110, 'sleep': 142, 'menu': 139,
       'home': 102, 'pgup': 104, 'pgdn': 109, 'end': 107,
       'up': 103, 'left': 105, 'right': 106, 'down': 108,
     }
     #F1-F12 扫描码 59..70
     self.CONTROL_SCAN.update({'f%d' % i: 58 + i for i in range(1, 13)})
-    self.MOD_SCAN = {'ctrl': 29, 'alt': 56, 'meta': 125}
+    self.MOD_SCAN = {'ctrl': 29, 'shift': 42, 'alt': 56, 'meta': 125}
 
   def _open_type_device(self):
     if getattr(self, '_type_fd', None) is not None:
@@ -930,6 +935,8 @@ h1 { font-size:16px; font-weight:600; margin:6px 0 12px; color:#9fb4d8; }
 .tabs button.active { background:#2f4a7a; color:#fff; border-color:#5b82c0; }
 .pad { width:100%; max-width:420px; display:none; grid-template-columns:repeat(3,1fr); gap:10px; }
 .pad.active { display:grid; }
+.tri-pad { width:100%; max-width:480px; display:none; }
+.tri-pad.active { display:flex; }
 button.key { height:64px; border:1px solid #2a3345; border-radius:14px; background:#1b2230;
          color:#e6e8eb; font-size:18px; font-weight:600; touch-action:none; user-select:none; }
 button.key:active, button.key.hold { background:#2f4a7a; border-color:#5b82c0; }
@@ -937,14 +944,28 @@ button.key small { font-weight:400; font-size:12px; color:#9fb4d8; }
 button.wide { grid-column:span 2; }
 button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 #status { margin-top:12px; font-size:13px; color:#7d8aa0; min-height:18px; }
-.kbpad { grid-template-columns:repeat(10,1fr); gap:5px; }
-button.kb { height:46px; border:1px solid #2a3345; border-radius:10px; background:#1b2230;
-            color:#e6e8eb; font-size:15px; font-weight:600; touch-action:none; user-select:none; }
-button.kb:active, button.kb.hold { background:#2f4a7a; border-color:#5b82c0; }
-button.kb.wide { grid-column:span 3; }
-#kbshift.on { background:#2f4a7a; border-color:#5b82c0; }
-.frow { grid-column:1/-1; display:flex; gap:5px; }
-.frow .kb { flex:1; height:40px; font-size:13px; }
+/* ===== 三角热区键盘 ===== */
+.tri-pad { flex-direction:column; gap:8px; }
+.tri-row { display:flex; gap:8px; }
+.tri-cell { position:relative; flex:1; aspect-ratio:1/1; }
+.tri-cell.single { aspect-ratio:auto; height:58px; }
+.tri-btn {
+  position:absolute; inset:0; border:0; padding:0; margin:0;
+  background:#1b2230; color:#e6e8eb; touch-action:none; user-select:none;
+  font-weight:700; font-size:15px;
+}
+.tri-btn.tl { clip-path:polygon(0 0,100% 0,0 100%); border-radius:10px 0 0 0; }
+.tri-btn.br { clip-path:polygon(100% 0,100% 100%,0 100%); border-radius:0 0 10px 0; }
+.tri-btn span { position:absolute; font-size:14px; }
+.tri-btn.tl span { top:14%; left:12%; }
+.tri-btn.br span { bottom:14%; right:12%; }
+.tri-btn:active { background:#2f4a7a; }
+.tri-btn.latched { background:#3a5d96; }
+.tri-cell.single .tri-btn {
+  position:relative; border-radius:10px; clip-path:none; background:#1b2230;
+  font-size:14px; height:100%;
+}
+.tri-cell.single .tri-btn:active { background:#2f4a7a; }
 </style>
 </head>
 <body>
@@ -972,57 +993,7 @@ button.kb.wide { grid-column:span 3; }
   <button class="key fn" data-k="+" data-repeat="0">+ 双击</button>
 </div>
 
-<div class="pad kbpad" id="pad2">
-<div class="frow">
-  <button class="kb" data-k="f1">F1</button><button class="kb" data-k="f2">F2</button>
-  <button class="kb" data-k="f3">F3</button><button class="kb" data-k="f4">F4</button>
-  <button class="kb" data-k="f5">F5</button><button class="kb" data-k="f6">F6</button>
-  <button class="kb" data-k="f7">F7</button><button class="kb" data-k="f8">F8</button>
-  <button class="kb" data-k="f9">F9</button><button class="kb" data-k="f10">F10</button>
-  <button class="kb" data-k="f11">F11</button><button class="kb" data-k="f12">F12</button>
-</div>
-
-  <button class="kb" data-k="esc">Esc</button>
-  <button class="kb" data-k="ctrl">Ctrl</button>
-  <button class="kb" data-k="alt">Alt</button>
-  <button class="kb" data-k="del">Del</button>
-  <button class="kb" data-k="home">Home</button>
-  <button class="kb" data-k="pgup">PgUp</button>
-  <button class="kb" data-k="pgdn">PgDn</button>
-  <button class="kb" data-k="end">End</button>
-  <button class="kb" data-k="up">▲</button>
-  <button class="kb" data-k="left">◀</button>
-  <button class="kb" data-k="down">▼</button>
-  <button class="kb" data-k="right">▶</button>
-
-  <button class="kb" data-k="1">1</button><button class="kb" data-k="2">2</button>
-  <button class="kb" data-k="3">3</button><button class="kb" data-k="4">4</button>
-  <button class="kb" data-k="5">5</button><button class="kb" data-k="6">6</button>
-  <button class="kb" data-k="7">7</button><button class="kb" data-k="8">8</button>
-  <button class="kb" data-k="9">9</button><button class="kb" data-k="0">0</button>
-
-  <button class="kb" data-k="q">q</button><button class="kb" data-k="w">w</button>
-  <button class="kb" data-k="e">e</button><button class="kb" data-k="r">r</button>
-  <button class="kb" data-k="t">t</button><button class="kb" data-k="y">y</button>
-  <button class="kb" data-k="u">u</button><button class="kb" data-k="i">i</button>
-  <button class="kb" data-k="o">o</button><button class="kb" data-k="p">p</button>
-
-  <button class="kb" data-k="a">a</button><button class="kb" data-k="s">s</button>
-  <button class="kb" data-k="d">d</button><button class="kb" data-k="f">f</button>
-  <button class="kb" data-k="g">g</button><button class="kb" data-k="h">h</button>
-  <button class="kb" data-k="j">j</button><button class="kb" data-k="k">k</button>
-  <button class="kb" data-k="l">l</button><button class="kb" data-k="enter">回车</button>
-
-  <button class="kb" id="kbshift" data-k="shift">⇧</button>
-  <button class="kb" data-k="z">z</button><button class="kb" data-k="x">x</button>
-  <button class="kb" data-k="c">c</button><button class="kb" data-k="v">v</button>
-  <button class="kb" data-k="b">b</button><button class="kb" data-k="n">n</button>
-  <button class="kb" data-k="m">m</button><button class="kb" data-k="backspace">退格</button>
-
-  <button class="kb wide" data-k=",">,</button>
-  <button class="kb wide" data-k="space">空格</button>
-  <button class="kb wide" data-k=".">.</button>
-</div>
+<div class="tri-pad" id="pad2"></div>
 
 <div id="status"></div>
 <script>
@@ -1055,51 +1026,87 @@ document.querySelectorAll('button.key').forEach(btn=>{
   btn.addEventListener('mouseleave',()=>stop(btn));
 });
 
-// ===== 键盘标签：远程输入文字 =====
-let kbShift=false;
-const SHIFT_MAP={
-  '1':'!','2':'@','3':'#','4':'$','5':'%','6':'^','7':'&','8':'*','9':'(','0':')',
-  ',':'<','.':'>','/':'?',';':':','"':"'",'[':'{',']':'}','`':'~','-':'_','=':'+'
+// ===== 三角热区键盘：按排位构建 =====
+const LABELS={
+  f1:'F1',f2:'F2',f3:'F3',f4:'F4',f5:'F5',f6:'F6',
+  f7:'F7',f8:'F8',f9:'F9',f10:'F10',f11:'F11',f12:'F12',
+  esc:'Esc',del:'Del',ins:'Ins',home:'Home',end:'End',
+  pgup:'PgUp',pgdn:'PgDn',sleep:'Sleep',menu:'菜单',
+  up:'▲',down:'▼',left:'◀',right:'▶',
+  enter:'回车',backspace:'退格',space:'空格',
+  ctrl:'Ctrl',shift:'Shift',alt:'Alt',meta:'Win'
 };
+//每排：cells 格数，每格两个三角令牌（末排为整键）
+const LAYOUT=[
+ {n:6,keys:[['f1','f2'],['f3','f4'],['f5','f6'],['f7','f8'],['f9','f10'],['f11','f12']]},
+ {n:6,keys:[['esc','home'],['end','del'],['ins','sleep'],['pgup','pgdn'],['up','left'],['down','right']]},
+ {n:5,keys:[['1','2'],['3','4'],['5','6'],['7','8'],['9','0']]},
+ {n:5,keys:[['q','w'],['e','r'],['t','y'],['u','i'],['o','p']]},
+ {n:5,keys:[['a','s'],['d','f'],['g','h'],['j','k'],['l','enter']]},
+ {n:5,keys:[['z','x'],['c','v'],['b','n'],['m',','],['.','space']]},
+ {n:5,single:['ctrl','shift','meta','menu','alt']}
+];
+const MODS=['ctrl','shift','alt','meta'];
+function lab(k){return LABELS[k]||k;}
 async function sendType(k){
   try{
     const r=await fetch('/type?key='+encodeURIComponent(k),{method:'POST'});
     const d=await r.json();
-    statusEl.textContent=d.ok?('已输入: '+k):('错误: '+d.error);
+    statusEl.textContent=d.ok?('已输入: '+lab(k)):('错误: '+d.error);
   }catch(e){statusEl.textContent='连接失败';}
 }
-function toggleShift(){
-  kbShift=!kbShift;
-  document.getElementById('kbshift').classList.toggle('on',kbShift);
-  document.querySelectorAll('#pad2 button.kb').forEach(btn=>{
-    const k=btn.dataset.k;
-    if(k.length!==1) return;
-    if(kbShift){
-      btn.textContent = SHIFT_MAP[k] || k.toUpperCase();
-    } else {
-      btn.textContent = k;
-    }
-  });
+function clearLatchVisual(){
+  document.querySelectorAll('.tri-btn.latched').forEach(b=>b.classList.remove('latched'));
 }
-document.querySelectorAll('#pad2 button.kb').forEach(btn=>{
+function bindTri(btn,token){
   function down(e){
     e.preventDefault();
-    const k=btn.dataset.k;
-    if(k==='shift'){toggleShift();return;}
-    if(k==='ctrl'||k==='alt'||k==='meta'){btn.classList.toggle('on');}
-    btn.classList.add('hold');
-    let out=k;
-    if(kbShift && k.length===1){out=SHIFT_MAP[k]||k.toUpperCase();}
-    sendType(out);
+    if(MODS.includes(token)){btn.classList.toggle('latched');}
+    else{clearLatchVisual();}
+    sendType(token);
   }
-  function up(e){e.preventDefault();btn.classList.remove('hold');}
+  function up(e){e.preventDefault();}
   btn.addEventListener('touchstart',down,{passive:false});
   btn.addEventListener('touchend',up,{passive:false});
   btn.addEventListener('touchcancel',up);
   btn.addEventListener('mousedown',down);
   btn.addEventListener('mouseup',up);
-  btn.addEventListener('mouseleave',up);
-});
+}
+(function build(){
+  const pad=document.getElementById('pad2');
+  LAYOUT.forEach(row=>{
+    const rowEl=document.createElement('div');
+    rowEl.className='tri-row';
+    if(row.single){
+      row.single.forEach(token=>{
+        const cell=document.createElement('div');
+        cell.className='tri-cell single';
+        const btn=document.createElement('button');
+        btn.className='tri-btn';
+        btn.textContent=lab(token);
+        bindTri(btn,token);
+        cell.appendChild(btn);
+        rowEl.appendChild(cell);
+      });
+    }else{
+      row.keys.forEach(pair=>{
+        const cell=document.createElement('div');
+        cell.className='tri-cell';
+        pair.forEach((token,idx)=>{
+          const btn=document.createElement('button');
+          btn.className='tri-btn '+(idx===0?'tl':'br');
+          const sp=document.createElement('span');
+          sp.textContent=lab(token);
+          btn.appendChild(sp);
+          bindTri(btn,token);
+          cell.appendChild(btn);
+        });
+        rowEl.appendChild(cell);
+      });
+    }
+    pad.appendChild(rowEl);
+  });
+})();
 </script>
 </body>
 </html>'''
@@ -1191,7 +1198,7 @@ def make_web_handler(ctl):
         key = (parse_qs(urlparse(self.path).query).get('key') or [''])[0]
         if len(key) != 1 and key not in (
             'enter', 'backspace', 'tab', 'space',
-            'ctrl', 'alt', 'meta', 'esc', 'del',
+            'ctrl', 'alt', 'meta', 'shift', 'esc', 'del', 'ins', 'sleep', 'menu',
             'home', 'end', 'pgup', 'pgdn', 'up', 'down', 'left', 'right',
             'f1', 'f2', 'f3', 'f4', 'f5', 'f6',
             'f7', 'f8', 'f9', 'f10', 'f11', 'f12'):
