@@ -941,7 +941,6 @@ button.key { height:64px; border:1px solid #2a3345; border-radius:14px; backgrou
          color:#e6e8eb; font-size:18px; font-weight:600; touch-action:none; user-select:none; }
 button.key:active, button.key.hold { background:#2f4a7a; border-color:#5b82c0; }
 button.key small { font-weight:400; font-size:12px; color:#9fb4d8; }
-button.wide { grid-column:span 2; }
 button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 #status { margin-top:12px; font-size:13px; color:#7d8aa0; min-height:18px; }
 /* ===== 三角热区键盘 ===== */
@@ -995,9 +994,9 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
   <button class="key" data-k="1" data-repeat="1">1</button>
   <button class="key" data-k="2" data-repeat="1">2</button>
   <button class="key" data-k="3" data-repeat="1">3</button>
-  <button class="key wide" data-k="0" data-repeat="0">0 按住左键</button>
-  <button class="key" data-k="." data-repeat="0">. 释放</button>
-  <button class="key fn" data-k="+" data-repeat="0">+ 双击</button>
+  <button class="key" data-k="0" data-repeat="0">0<br><small>按住左键</small></button>
+  <button class="key" data-k="." data-repeat="0">.<br><small>释放</small></button>
+  <button class="key fn" data-k="+" data-repeat="0">+<br><small>双击</small></button>
 </div>
 
 <div class="tri-pad" id="pad2"></div>
