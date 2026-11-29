@@ -990,10 +990,10 @@ button.kb.wide { grid-column:span 3; }
   <button class="kb" data-k="pgup">PgUp</button>
   <button class="kb" data-k="pgdn">PgDn</button>
   <button class="kb" data-k="end">End</button>
-  <button class="kb" data-k="up">↑</button>
-  <button class="kb" data-k="left">←</button>
-  <button class="kb" data-k="down">↓</button>
-  <button class="kb" data-k="right">→</button>
+  <button class="kb" data-k="up">▲</button>
+  <button class="kb" data-k="left">◀</button>
+  <button class="kb" data-k="down">▼</button>
+  <button class="kb" data-k="right">▶</button>
 
   <button class="kb" data-k="1">1</button><button class="kb" data-k="2">2</button>
   <button class="kb" data-k="3">3</button><button class="kb" data-k="4">4</button>
