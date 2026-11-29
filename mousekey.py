@@ -51,9 +51,36 @@ KEY_NUMLOCK=0x45; KEY_SCROLLLOCK=0x46
 KEY_KP=dict(zip(range(0x52,0x5c), '0123456789'))  # KEY_KP0..9
 KEY_KPDOT=0x53; KEY_KPENTER=0x60; KEY_KPMINUS=0x4a
 KEY_KPPLUS=0x4e; KEY_KPSLASH=0x62; KEY_KPASTERISK=0x37
-# uinput ioctl
-UI_SET_EVBIT=0x40045564; UI_SET_KEYBIT=0x40045565; UI_SET_RELBIT=0x40045566
-UI_DEV_CREATE=0x5501; UI_DEV_DESTROY=0x5502
+# ioctl 编码：MIPS 方向位与通用架构不同，运行时按架构计算，避免写死 x86 常量
+import platform as _platform
+if _platform.machine().startswith('mips'):
+  _IOC_NONE, _IOC_READ, _IOC_WRITE = 1, 2, 4
+  _IOC_DIRSHIFT = 29
+  _IOC_DIRMASK = 7
+else:
+  _IOC_NONE, _IOC_READ, _IOC_WRITE = 0, 2, 1
+  _IOC_DIRSHIFT = 30
+  _IOC_DIRMASK = 3
+
+def _ioc_encode(direction, dev_type, nr, size):
+  return ((direction & _IOC_DIRMASK) << _IOC_DIRSHIFT) | \
+         ((size & 0x1fff) << 16) | ((dev_type & 0xff) << 8) | (nr & 0xff)
+
+def _IOW(dev_type, nr, size):
+  return _ioc_encode(_IOC_WRITE, dev_type, nr, size)
+
+def _IOR(dev_type, nr, size):
+  return _ioc_encode(_IOC_READ, dev_type, nr, size)
+
+def _IO(dev_type, nr):
+  return _ioc_encode(_IOC_NONE, dev_type, nr, 0)
+
+# uinput ioctl（'U'=0x55，参数 int=4 字节）
+UI_SET_EVBIT = _IOW(0x55, 100, 4)
+UI_SET_KEYBIT = _IOW(0x55, 101, 4)
+UI_SET_RELBIT = _IOW(0x55, 102, 4)
+UI_DEV_CREATE = _IO(0x55, 1)
+UI_DEV_DESTROY = _IO(0x55, 2)
 
 
 class timeval(ctypes.Structure):
@@ -429,8 +456,12 @@ class CtypesEvdevBackend(Backend):
     self.require_keypad = require_keypad
     self.device_path = device_path or self._find_device(require_keypad)
     if not self.device_path:
-      raise RuntimeError('未找到可用的键盘设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
-    self.fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
+      if require_keypad:
+        raise RuntimeError('未找到可用的键盘设备，请用 --device 或 MOUSEKEY_DEVICE 指定')
+      #纯远程注入模式：没有源键盘也允许，只写 uinput，不做监听
+      self.fd = None
+    else:
+      self.fd = os.open(self.device_path, os.O_RDONLY | os.O_NONBLOCK)
     self._grabbed = False
     self._mouse_fd = None
     self._kbd_fd = None
@@ -462,7 +493,9 @@ class CtypesEvdevBackend(Backend):
 
   @staticmethod
   def _ioc(direction, dev_type, nr, size):
-    return (direction << 30) | (size << 16) | (dev_type << 8) | nr
+    #调用方按通用方向值传入（读=2、写=1），这里换算成当前架构真实编码
+    mapped = _IOC_READ if direction == 2 else _IOC_WRITE
+    return _ioc_encode(mapped, dev_type, nr, size)
 
   @classmethod
   def _read_key_bits(cls, path):
@@ -535,7 +568,11 @@ class CtypesEvdevBackend(Backend):
   def _create_uinput(self, name, key_bits, rel_bits):
     fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
     libc = ctypes.CDLL(None, use_errno=True)
-    for bit in [EV_KEY, EV_REL]:
+    #只声明实际需要的事件类型，老内核（如 4.19）对无 REL 位却声明 EV_REL 会 EINVAL
+    ev_bits = [EV_KEY]
+    if rel_bits:
+      ev_bits.append(EV_REL)
+    for bit in ev_bits:
       if libc.ioctl(fd, UI_SET_EVBIT, bit) != 0:
         raise OSError(ctypes.get_errno(), 'UI_SET_EVBIT 失败')
     for bit in key_bits:
