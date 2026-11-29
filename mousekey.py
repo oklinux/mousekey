@@ -977,7 +977,7 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 <body>
 <h1>欧侃鼠标远程</h1>
 <div class="tabs">
-  <button id="tab1" class="active" onclick="showTab(1)">数字键盘</button>
+  <button id="tab1" class="active" onclick="showTab(1)">鼠标</button>
   <button id="tab2" onclick="showTab(2)">键盘</button>
 </div>
 
@@ -985,15 +985,15 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
   <button class="key fn" data-k="/" data-repeat="1">/ 轮上</button>
   <button class="key fn" data-k="*" data-repeat="1">* 轮下</button>
   <button class="key fn" data-k="-" data-repeat="0">- 右键</button>
-  <button class="key" data-k="7" data-repeat="1">7</button>
-  <button class="key" data-k="8" data-repeat="1">8</button>
-  <button class="key" data-k="9" data-repeat="1">9</button>
-  <button class="key" data-k="4" data-repeat="1">4</button>
-  <button class="key" data-k="5" data-repeat="0">5<br><small>单击</small></button>
-  <button class="key" data-k="6" data-repeat="1">6</button>
-  <button class="key" data-k="1" data-repeat="1">1</button>
-  <button class="key" data-k="2" data-repeat="1">2</button>
-  <button class="key" data-k="3" data-repeat="1">3</button>
+  <button class="key" data-k="7" data-repeat="1">↖</button>
+  <button class="key" data-k="8" data-repeat="1">↑</button>
+  <button class="key" data-k="9" data-repeat="1">↗</button>
+  <button class="key" data-k="4" data-repeat="1">←</button>
+  <button class="key" data-k="5" data-repeat="0">●<br><small>单击</small></button>
+  <button class="key" data-k="6" data-repeat="1">→</button>
+  <button class="key" data-k="1" data-repeat="1">↙</button>
+  <button class="key" data-k="2" data-repeat="1">↓</button>
+  <button class="key" data-k="3" data-repeat="1">↘</button>
   <button class="key" data-k="0" data-repeat="0">0<br><small>按住左键</small></button>
   <button class="key" data-k="." data-repeat="0">.<br><small>释放</small></button>
   <button class="key fn" data-k="+" data-repeat="0">+<br><small>双击</small></button>
