@@ -947,25 +947,27 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 /* ===== 三角热区键盘 ===== */
 .tri-pad { flex-direction:column; gap:8px; }
 .tri-row { display:flex; gap:8px; }
-.tri-cell { position:relative; flex:1; aspect-ratio:1/1; }
-.tri-cell.single { aspect-ratio:auto; height:58px; }
+.tri-cell { position:relative; flex:1; aspect-ratio:1/1;
+            border:1px solid #3a465c; border-radius:10px; overflow:hidden; background:#141a26; }
+.tri-cell.hcell { aspect-ratio:auto; height:56px; overflow:visible; }
 .tri-btn {
   position:absolute; inset:0; border:0; padding:0; margin:0;
   background:#1b2230; color:#e6e8eb; touch-action:none; user-select:none;
   font-weight:700; font-size:15px;
 }
-.tri-btn.tl { clip-path:polygon(0 0,100% 0,0 100%); border-radius:10px 0 0 0; }
-.tri-btn.br { clip-path:polygon(100% 0,100% 100%,0 100%); border-radius:0 0 10px 0; }
-.tri-btn span { position:absolute; font-size:14px; }
-.tri-btn.tl span { top:14%; left:12%; }
-.tri-btn.br span { bottom:14%; right:12%; }
+.tri-btn.tl { clip-path:polygon(0 0,100% 0,0 100%); }
+.tri-btn.br { clip-path:polygon(100% 0,100% 100%,0 100%); }
+.tri-btn.full { position:relative; clip-path:none; border-radius:9px; height:100%; }
+.tri-btn span { position:absolute; top:8%; font-size:13px; }
+.tri-btn.tl span { left:10%; }
+.tri-btn.br span { right:10%; }
+.tri-btn.full span { position:static; }
 .tri-btn:active { background:#2f4a7a; }
 .tri-btn.latched { background:#3a5d96; }
-.tri-cell.single .tri-btn {
-  position:relative; border-radius:10px; clip-path:none; background:#1b2230;
-  font-size:14px; height:100%;
-}
-.tri-cell.single .tri-btn:active { background:#2f4a7a; }
+.tri-line { position:absolute; left:-8%; top:-8%; width:116%; height:116%;
+            pointer-events:none; z-index:2;
+            background:linear-gradient(to bottom right, transparent calc(50% - 1px),
+            #3a465c calc(50% - 1px), #3a465c calc(50% + 1px), transparent calc(50% + 1px)); }
 </style>
 </head>
 <body>
@@ -1043,8 +1045,9 @@ const LAYOUT=[
  {n:5,keys:[['1','2'],['3','4'],['5','6'],['7','8'],['9','0']]},
  {n:5,keys:[['q','w'],['e','r'],['t','y'],['u','i'],['o','p']]},
  {n:5,keys:[['a','s'],['d','f'],['g','h'],['j','k'],['l','enter']]},
- {n:5,keys:[['z','x'],['c','v'],['b','n'],['m',','],['.','space']]},
- {n:5,single:['ctrl','shift','meta','menu','alt']}
+ {n:5,keys:[['z','x'],['c','v'],['b','n'],['m',','],['.',null]]},
+ {n:6,keys:[['ctrl',null],['shift',null],['meta',null],['space',null],
+            ['alt',null],['menu','backspace']]}
 ];
 const MODS=['ctrl','shift','alt','meta'];
 function lab(k){return LABELS[k]||k;}
@@ -1077,21 +1080,11 @@ function bindTri(btn,token){
   LAYOUT.forEach(row=>{
     const rowEl=document.createElement('div');
     rowEl.className='tri-row';
-    if(row.single){
-      row.single.forEach(token=>{
-        const cell=document.createElement('div');
-        cell.className='tri-cell single';
-        const btn=document.createElement('button');
-        btn.className='tri-btn';
-        btn.textContent=lab(token);
-        bindTri(btn,token);
-        cell.appendChild(btn);
-        rowEl.appendChild(cell);
-      });
-    }else{
-      row.keys.forEach(pair=>{
-        const cell=document.createElement('div');
-        cell.className='tri-cell';
+    row.keys.forEach(pair=>{
+      const cell=document.createElement('div');
+      const hasTwo = pair[0]!==null && pair[1]!==null;
+      cell.className='tri-cell'+(hasTwo?'':' hcell');
+      if(hasTwo){
         pair.forEach((token,idx)=>{
           const btn=document.createElement('button');
           btn.className='tri-btn '+(idx===0?'tl':'br');
@@ -1101,9 +1094,19 @@ function bindTri(btn,token){
           bindTri(btn,token);
           cell.appendChild(btn);
         });
-        rowEl.appendChild(cell);
-      });
-    }
+        const line=document.createElement('div');
+        line.className='tri-line';
+        cell.appendChild(line);
+      }else{
+        const token=pair[0];
+        const btn=document.createElement('button');
+        btn.className='tri-btn full';
+        btn.textContent=lab(token);
+        bindTri(btn,token);
+        cell.appendChild(btn);
+      }
+      rowEl.appendChild(cell);
+    });
     pad.appendChild(rowEl);
   });
 })();
