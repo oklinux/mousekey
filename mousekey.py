@@ -957,10 +957,15 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 }
 .tri-btn.tl { clip-path:polygon(0 0,100% 0,0 100%); }
 .tri-btn.br { clip-path:polygon(100% 0,100% 100%,0 100%); }
-.tri-btn.full { position:relative; clip-path:none; border-radius:9px; height:100%; }
-.tri-btn span { position:absolute; top:8%; font-size:13px; }
-.tri-btn.tl span { left:10%; }
-.tri-btn.br span { right:10%; }
+.tri-btn.full { position:relative; clip-path:none; border-radius:9px; height:100%;
+                display:flex; align-items:center; justify-content:center; }
+.tri-btn span { position:absolute; font-size:13px; }
+/* 字符键：三角内垂直居中 */
+.tri-btn.char.tl span { top:50%; left:12%; transform:translateY(-50%); }
+.tri-btn.char.br span { top:50%; right:12%; transform:translateY(-50%); }
+/* 非字符键：左上贴顶、右下贴底 */
+.tri-btn.nc.tl span { top:10%; left:10%; }
+.tri-btn.nc.br span { bottom:10%; right:10%; }
 .tri-btn.full span { position:static; }
 .tri-btn:active { background:#2f4a7a; }
 .tri-btn.latched { background:#3a5d96; }
@@ -1087,7 +1092,8 @@ function bindTri(btn,token){
       if(hasTwo){
         pair.forEach((token,idx)=>{
           const btn=document.createElement('button');
-          btn.className='tri-btn '+(idx===0?'tl':'br');
+          const kind=(token.length===1)?'char':'nc';
+          btn.className='tri-btn '+kind+' '+(idx===0?'tl':'br');
           const sp=document.createElement('span');
           sp.textContent=lab(token);
           btn.appendChild(sp);
