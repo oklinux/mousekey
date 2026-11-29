@@ -1038,6 +1038,11 @@ button.fn { height:52px; font-size:14px; background:#171d28; color:#9fb4d8; }
 
 <div class="tri-pad" id="pad2"></div>
 
+<a href="/screenshot" target="_blank"
+   style="width:100%;max-width:420px;height:40px;line-height:40px;text-align:center;
+          border-radius:10px;background:#171d28;color:#9fb4d8;
+          border:1px solid #2a3345;text-decoration:none;font-size:15px;">截图</a>
+
 <div id="status"></div>
 <script>
 const statusEl=document.getElementById('status');
@@ -1222,7 +1227,19 @@ def make_web_handler(ctl):
       if not self._authed():
         self._need_auth()
         return
-      if self.path.split('?')[0] == '/':
+      plain_path = self.path.split('?')[0]
+      if plain_path == '/screenshot':
+        try:
+          body = capture_x11_png()
+        except Exception as e:
+          self._json({'ok': False, 'error': str(e)}, 400)
+          return
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+      elif plain_path == '/':
         body = PAGE.encode()
         self.send_response(200)
         self.send_header('Content-Type', 'text/html; charset=utf-8')
@@ -1291,6 +1308,217 @@ def run_remote(port):
     pass
   finally:
     server.server_close()
+
+
+# ========== X11 截图（ctypes + zlib，零额外依赖） ==========
+class _XImage(ctypes.Structure):
+  _fields_ = [
+    ('width', ctypes.c_int), ('height', ctypes.c_int),
+    ('xoffset', ctypes.c_int), ('format', ctypes.c_int),
+    ('data', ctypes.c_char_p),
+    ('byte_order', ctypes.c_int), ('bitmap_unit', ctypes.c_int),
+    ('bitmap_bit_order', ctypes.c_int), ('bitmap_pad', ctypes.c_int),
+    ('depth', ctypes.c_int),
+    ('bits_per_pixel', ctypes.c_ulong),
+    ('red_mask', ctypes.c_ulong), ('green_mask', ctypes.c_ulong),
+    ('blue_mask', ctypes.c_ulong),
+    ('obdata', ctypes.c_ulong),
+  ]
+
+
+def _setup_x_env():
+  #服务以 root 运行时，借用桌面用户的 Xauthority；已显式设置则不覆盖
+  if not os.environ.get('DISPLAY'):
+    os.environ['DISPLAY'] = ':0'
+  if not os.environ.get('XAUTHORITY'):
+    candidates = []
+    for home in ('/home', '/root'):
+      try:
+        names = os.listdir(home)
+      except OSError:
+        continue
+      for name in names:
+        p = os.path.join(home, name, '.Xauthority')
+        if os.path.isfile(p):
+          candidates.append((os.path.getmtime(p), p))
+    if candidates:
+      os.environ['XAUTHORITY'] = max(candidates)[1]
+
+
+def _mask_shift(mask):
+  if not mask:
+    return 0, 0
+  low = 0
+  while (mask >> low) & 1 == 0:
+    low += 1
+  size = mask.bit_length() - low
+  return low, size
+
+
+def capture_x11_png():
+  import zlib
+  _setup_x_env()
+  try:
+    x11 = ctypes.CDLL('libX11.so.6')
+  except OSError:
+    raise RuntimeError('未找到 libX11，X11 截图不可用')
+  x11.XOpenDisplay.restype = ctypes.c_void_p
+  x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+  #全部显式声明类型，避免 64 位下句柄/XID 被默认截断成 c_int
+  x11.XDefaultScreen.restype = ctypes.c_int
+  x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+  x11.XDefaultRootWindow.restype = ctypes.c_ulong
+  x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+  x11.XDisplayWidth.restype = ctypes.c_int
+  x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+  x11.XDisplayHeight.restype = ctypes.c_int
+  x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+  x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+  x11.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+  dpy = x11.XOpenDisplay(None)
+  if not dpy:
+    raise RuntimeError('无法打开 X 显示 %s（检查 DISPLAY/XAUTHORITY）'
+                       % os.environ.get('DISPLAY'))
+  try:
+    screen = x11.XDefaultScreen(dpy)
+    root = x11.XDefaultRootWindow(dpy)
+    w = x11.XDisplayWidth(dpy, screen)
+    h = x11.XDisplayHeight(dpy, screen)
+    x11.XGetImage.restype = ctypes.POINTER(_XImage)
+    x11.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                              ctypes.c_int, ctypes.c_int,
+                              ctypes.c_uint, ctypes.c_uint,
+                              ctypes.c_ulong, ctypes.c_int]
+    img = x11.XGetImage(dpy, root, 0, 0, w, h, ctypes.c_ulong(~0), 2)
+    if not img:
+      raise RuntimeError('XGetImage 失败')
+    im = img.contents
+    raw = ctypes.string_at(im.data, im.width * im.height *
+                           (im.bits_per_pixel // 8))
+    bpp = int(im.bits_per_pixel)
+    rl, rs = _mask_shift(im.red_mask)
+    gl, gs = _mask_shift(im.green_mask)
+    bl, bs = _mask_shift(im.blue_mask)
+    stride = (w * bpp + 7) // 8
+    rows = []
+    for y in range(h):
+      line = bytearray()
+      base = y * stride
+      for x in range(w):
+        if bpp >= 32:
+          pixel = int.from_bytes(raw[base + x * 4:base + x * 4 + 4], 'little')
+        elif bpp >= 16:
+          pixel = int.from_bytes(raw[base + x * 2:base + x * 2 + 2], 'little')
+        else:
+          pixel = raw[base + x]
+        r = ((pixel & im.red_mask) >> rl) << (8 - rs)
+        g = ((pixel & im.green_mask) >> gl) << (8 - gs)
+        b = ((pixel & im.blue_mask) >> bl) << (8 - bs)
+        line += bytes((r, g, b))
+      rows.append(b'\x00' + bytes(line))
+    x11.XDestroyImage(img)
+  finally:
+    x11.XCloseDisplay(dpy)
+
+  def chunk(tag, data):
+    crc = zlib.crc32(tag + data) & 0xffffffff
+    return (len(data).to_bytes(4, 'big') + tag + data +
+            crc.to_bytes(4, 'big'))
+  ihdr = (w.to_bytes(4, 'big') + h.to_bytes(4, 'big') +
+          bytes((8, 2, 0, 0, 0)))  # 8位、RGB
+  return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) +
+          chunk(b'IDAT', zlib.compress(b''.join(rows), 6)) +
+          chunk(b'IEND', b''))
+
+
+# ========== AI agent 接口：单次执行即退出，输出 JSON ==========
+AGENT_TYPE_TOKENS = set(
+    'enter backspace tab space ctrl alt meta shift esc del ins sleep menu '
+    'home end pgup pgdn up down left right '
+    'f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 f11 f12'.split())
+
+
+def run_agent(argv):
+  try:
+    backend = CtypesEvdevBackend(os.environ.get('MOUSEKEY_DEVICE'),
+                                 require_keypad=False)
+    name = 'ctypes'
+  except Exception:
+    backend = PynputBackend()
+    name = 'pynput'
+
+  def out(obj, code=0):
+    obj['backend'] = name
+    print(json.dumps(obj, ensure_ascii=False))
+    return code
+
+  if not argv:
+    return out({'ok': False, 'error': '缺少动作，见 mousekey agent help'}, 1)
+  action = argv[0]
+  if action == 'help':
+    print('''用法：mousekey agent <动作> [参数]
+  move <dx> <dy>            相对移动鼠标
+  click [left|right|middle] [次数]  单击，默认左键一次
+  dblclick [button]         双击
+  press [button]            按住鼠标键（默认左键）
+  release [button]          释放鼠标键
+  wheel <dy>                滚轮，正向上负向下
+  key <令牌...>             按键，如 key a / key ctrl c / key enter
+  text <字符串>             逐字符输入整段文本
+  shot [输出路径]           X11 截图存 PNG，默认 /tmp/mousekey-shot.png
+输出统一为 JSON，退出码 0 成功、1 失败。''')
+    return 0
+  try:
+    if action == 'move':
+      if len(argv) < 3:
+        raise ValueError('move 需要 dx dy 两个参数')
+      backend.move(int(argv[1]), int(argv[2]))
+    elif action in ('click', 'dblclick'):
+      button = argv[1] if len(argv) > 1 else 'left'
+      if action == 'dblclick':
+        count = 2
+      elif len(argv) > 2:
+        count = int(argv[2])
+      else:
+        count = 1
+      backend.click(button, count)
+    elif action in ('press', 'release'):
+      button = argv[1] if len(argv) > 1 else 'left'
+      if action == 'press':
+        backend.mouse_press(button)
+      else:
+        backend.mouse_release(button)
+    elif action == 'wheel':
+      if len(argv) < 2:
+        raise ValueError('wheel 需要滚动量参数')
+      backend.scroll(int(argv[1]))
+    elif action == 'key':
+      tokens = argv[1:]
+      if not tokens:
+        raise ValueError('key 至少需要一个按键令牌')
+      for t in tokens:
+        if len(t) != 1 and t not in AGENT_TYPE_TOKENS:
+          raise ValueError('不支持的按键: %s' % t)
+      #修饰键走后端锁定机制，紧跟主键自动组合并释放
+      for t in tokens:
+        backend.type_char(t)
+    elif action == 'text':
+      if len(argv) < 2:
+        raise ValueError('text 需要字符串参数')
+      for ch in argv[1]:
+        backend.type_char(ch)
+    elif action == 'shot':
+      png = capture_x11_png()
+      path = argv[1] if len(argv) > 1 else '/tmp/mousekey-shot.png'
+      with open(path, 'wb') as f:
+        f.write(png)
+      return out({'ok': True, 'action': 'shot', 'path': path,
+                  'bytes': len(png)})
+    else:
+      raise ValueError('未知动作: %s' % action)
+  except Exception as e:
+    return out({'ok': False, 'error': str(e)}, 1)
+  return out({'ok': True, 'action': action}, 0)
 
 
 # ========== 安装：桌面自启 + 远程服务一次配齐 ==========
@@ -1419,6 +1647,8 @@ def main():
     port = int(args[1]) if len(args) > 1 and args[1].isdigit() else 3062
     run_remote(port)
     return
+  if args and args[0] == 'agent':
+    sys.exit(run_agent(args[1:]))
   # 默认：本机键盘模式
   jianchaYL()
   backend, layout = choose_backend(sys.argv)
