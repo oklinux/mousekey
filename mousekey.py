@@ -1229,13 +1229,20 @@ def make_web_handler(ctl):
         return
       plain_path = self.path.split('?')[0]
       if plain_path == '/screenshot':
+        from urllib.parse import parse_qs, urlparse
+        small = parse_qs(urlparse(self.path).query).get('small') == ['1']
         try:
-          body = capture_x11_png()
+          if small:
+            body = capture_x11_jpeg(0.5)
+            ctype = 'image/jpeg'
+          else:
+            body = capture_x11_png()
+            ctype = 'image/png'
         except Exception as e:
           self._json({'ok': False, 'error': str(e)}, 400)
           return
         self.send_response(200)
-        self.send_header('Content-Type', 'image/png')
+        self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1355,8 +1362,8 @@ def _mask_shift(mask):
   return low, size
 
 
-def capture_x11_png():
-  import zlib
+def capture_x11_rgb():
+  #返回 (宽, 高, RGB 原始字节)
   _setup_x_env()
   try:
     x11 = ctypes.CDLL('libX11.so.6')
@@ -1400,9 +1407,8 @@ def capture_x11_png():
     gl, gs = _mask_shift(im.green_mask)
     bl, bs = _mask_shift(im.blue_mask)
     stride = (w * bpp + 7) // 8
-    rows = []
+    rgb = bytearray()
     for y in range(h):
-      line = bytearray()
       base = y * stride
       for x in range(w):
         if bpp >= 32:
@@ -1414,12 +1420,19 @@ def capture_x11_png():
         r = ((pixel & im.red_mask) >> rl) << (8 - rs)
         g = ((pixel & im.green_mask) >> gl) << (8 - gs)
         b = ((pixel & im.blue_mask) >> bl) << (8 - bs)
-        line += bytes((r, g, b))
-      rows.append(b'\x00' + bytes(line))
+        rgb += bytes((r, g, b))
     x11.XDestroyImage(img)
   finally:
     x11.XCloseDisplay(dpy)
+  return w, h, bytes(rgb)
 
+
+def _png_encode(w, h, rgb):
+  import zlib
+  rows = []
+  row_bytes = w * 3
+  for y in range(h):
+    rows.append(b'\x00' + rgb[y * row_bytes:(y + 1) * row_bytes])
   def chunk(tag, data):
     crc = zlib.crc32(tag + data) & 0xffffffff
     return (len(data).to_bytes(4, 'big') + tag + data +
@@ -1429,6 +1442,141 @@ def capture_x11_png():
   return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr) +
           chunk(b'IDAT', zlib.compress(b''.join(rows), 6)) +
           chunk(b'IEND', b''))
+
+
+def capture_x11_png():
+  w, h, rgb = capture_x11_rgb()
+  return _png_encode(w, h, rgb)
+
+
+def capture_x11_jpeg(scale=1, quality=55):
+  #需要 Pillow；scale<1 时先缩小，回传体积可降一个数量级
+  try:
+    from PIL import Image
+  except ImportError:
+    raise RuntimeError('未安装 Pillow，无法输出 JPEG')
+  import io
+  w, h, rgb = capture_x11_rgb()
+  im = Image.frombytes('RGB', (w, h), rgb)
+  if scale and scale != 1:
+    im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+  buf = io.BytesIO()
+  im.save(buf, 'JPEG', quality=quality, optimize=True)
+  return buf.getvalue()
+
+
+# ========== UPnP IGD：申请端口映射并获取光猫公网 IP ==========
+def _ssdp_discover():
+  import socket
+  msg = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n'
+         'MAN: "ssdp:discover"\r\nMX: 2\r\n'
+         'ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n')
+  s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  s.settimeout(5)
+  s.sendto(msg.encode(), ('239.255.255.250', 1900))
+  locations = []
+  while True:
+    try:
+      data, addr = s.recvfrom(4096)
+    except socket.timeout:
+      break
+    for line in data.decode(errors='replace').splitlines():
+      if line.upper().startswith('LOCATION:'):
+        loc = line.split(':', 1)[1].strip()
+        if loc not in locations:
+          locations.append(loc)
+  if not locations:
+    raise RuntimeError('未发现 UPnP 网关（IGD）')
+  return locations[0]
+
+
+def _upnp_soap(control_url, service_type, action, fields):
+  #用 http.client 保留 SOAPAction 大小写：urllib 会把它规范化成 Soapaction，
+  #这台嵌入式 IGD 按精确字符串匹配，会回 400
+  import http.client, urllib.parse
+  body_rows = ['<?xml version="1.0"?>',
+               '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+               's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">',
+               '<s:Body><u:%s xmlns:u="%s">' % (action, service_type)]
+  for k, v in fields:
+    body_rows.append('<%s>%s</%s>' % (k, v, k))
+  body_rows.append('</u:%s></s:Body></s:Envelope>' % action)
+  parts = urllib.parse.urlparse(control_url)
+  conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=8)
+  conn.request('POST', parts.path, ''.join(body_rows).encode(), {
+    'SOAPAction': '"%s#%s"' % (service_type, action),
+    'Content-Type': 'text/xml; charset=utf-8',
+    'User-Agent': 'mousekey-upnp/1.0'})
+  resp = conn.getresponse()
+  text = resp.read().decode(errors='replace')
+  conn.close()
+  if resp.status >= 400:
+    raise RuntimeError('%s %s 返回 %d：%s' %
+                       (action, control_url, resp.status, text))
+  return text
+
+
+def upnp_aiport(ext_port=10022, int_port=22, proto='TCP'):
+  import urllib.request, urllib.parse
+  import xml.etree.ElementTree as ET
+  location = _ssdp_discover()
+  desc = urllib.request.urlopen(location, timeout=8).read()
+  root = ET.fromstring(desc)
+
+  def tag(e):
+    return e.tag.split('}', 1)[-1]
+  base = None
+  for e in root.iter():
+    if tag(e) == 'URLBase' and e.text:
+      base = e.text
+  if not base:
+    parts = urllib.parse.urlparse(location)
+    base = '%s://%s' % (parts.scheme, parts.netloc)
+
+  control_url = service_type = None
+  for svc in root.iter():
+    if tag(svc) != 'service':
+      continue
+    stype = next((x.text for x in svc if tag(x) == 'serviceType'), '')
+    if stype.endswith(('WANIPConnection:1', 'WANPPPConnection:1',
+                       'WANIPConnection:2')):
+      cup = next((x.text for x in svc if tag(x) == 'controlURL'), '')
+      control_url = urllib.parse.urljoin(base, cup)
+      service_type = stype
+      break
+  if not control_url:
+    raise RuntimeError('IGD 描述中未找到 WAN 连接服务')
+
+  ext_resp = _upnp_soap(control_url, service_type,
+                        'GetExternalIPAddress', [])
+  public_ip = ''
+  er = ET.fromstring(ext_resp)
+  for e in er.iter():
+    if tag(e) == 'NewExternalIPAddress':
+      public_ip = e.text or ''
+
+  #本机内网 IP：取默认路由出口网卡上的地址
+  import socket
+  probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+  try:
+    probe.connect((urllib.parse.urlparse(base).hostname or '192.168.1.1', 80))
+    lan_ip = probe.getsockname()[0]
+  finally:
+    probe.close()
+
+  _upnp_soap(control_url, service_type, 'AddPortMapping', [
+    ('NewRemoteHost', ''),
+    ('NewExternalPort', int(ext_port)),
+    ('NewProtocol', proto),
+    ('NewInternalPort', int(int_port)),
+    ('NewInternalClient', lan_ip),
+    ('NewEnabled', 1),
+    ('NewPortMappingDescription', 'mousekey-ssh'),
+    ('NewLeaseDuration', 0),
+  ])
+  return {'public_ip': public_ip, 'external_port': int(ext_port),
+          'internal_port': int(int_port), 'protocol': proto,
+          'lan_ip': lan_ip, 'control_url': control_url}
 
 
 # ========== AI agent 接口：单次执行即退出，输出 JSON ==========
@@ -1473,6 +1621,23 @@ def run_agent(argv):
       if len(argv) < 3:
         raise ValueError('move 需要 dx dy 两个参数')
       backend.move(int(argv[1]), int(argv[2]))
+    elif action in ('place', 'absmove'):
+      #通过 X11 把指针绝对定位到屏幕坐标（uinput 只支持相对移动）
+      if len(argv) < 3:
+        raise ValueError('place 需要 x y 两个参数')
+      _setup_x_env()
+      x11 = ctypes.CDLL('libX11.so.6')
+      x11.XOpenDisplay.restype = ctypes.c_void_p
+      dpy = x11.XOpenDisplay(None)
+      if not dpy:
+        raise RuntimeError('无法打开 X 显示，place 不可用')
+      x11.XWarpPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                                   ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_uint, ctypes.c_uint,
+                                   ctypes.c_int, ctypes.c_int]
+      x11.XWarpPointer(dpy, 0, 0, 0, 0, 0, 0, int(argv[1]), int(argv[2]))
+      x11.XFlush(dpy)
+      x11.XCloseDisplay(dpy)
     elif action in ('click', 'dblclick'):
       button = argv[1] if len(argv) > 1 else 'left'
       if action == 'dblclick':
@@ -1508,12 +1673,30 @@ def run_agent(argv):
       for ch in argv[1]:
         backend.type_char(ch)
     elif action == 'shot':
-      png = capture_x11_png()
-      path = argv[1] if len(argv) > 1 else '/tmp/mousekey-shot.png'
+      rest = argv[1:]
+      small = '--small' in rest
+      rest = [a for a in rest if a != '--small']
+      path = rest[0] if rest else '/tmp/mousekey-shot.png'
+      if path.lower().endswith(('.jpg', '.jpeg')):
+        data = capture_x11_jpeg(0.5 if small else 1)
+        kind = 'jpeg'
+      else:
+        if small:
+          try:
+            from PIL import Image
+            w, h, rgb = capture_x11_rgb()
+            im = Image.frombytes('RGB', (w, h), rgb).resize((w // 2, h // 2))
+            import io
+            buf = io.BytesIO(); im.save(buf, 'PNG'); data = buf.getvalue()
+            kind = 'png-small'
+          except ImportError:
+            data = capture_x11_png(); kind = 'png'
+        else:
+          data = capture_x11_png(); kind = 'png'
       with open(path, 'wb') as f:
-        f.write(png)
+        f.write(data)
       return out({'ok': True, 'action': 'shot', 'path': path,
-                  'bytes': len(png)})
+                  'format': kind, 'bytes': len(data)})
     else:
       raise ValueError('未知动作: %s' % action)
   except Exception as e:
@@ -1649,6 +1832,17 @@ def main():
     return
   if args and args[0] == 'agent':
     sys.exit(run_agent(args[1:]))
+  if args and args[0] == 'aiport':
+    ext = int(args[1]) if len(args) > 1 and args[1].isdigit() else 10022
+    intp = int(args[2]) if len(args) > 2 and args[2].isdigit() else 22
+    try:
+      result = upnp_aiport(ext, intp)
+      print(json.dumps(dict(result, ok=True), ensure_ascii=False))
+    except Exception as e:
+      print(json.dumps({'ok': False, 'error': str(e)},
+                       ensure_ascii=False))
+      sys.exit(1)
+    return
   # 默认：本机键盘模式
   jianchaYL()
   backend, layout = choose_backend(sys.argv)
