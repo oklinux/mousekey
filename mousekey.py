@@ -1045,9 +1045,9 @@ const LAYOUT=[
  {n:5,keys:[['1','2'],['3','4'],['5','6'],['7','8'],['9','0']]},
  {n:5,keys:[['q','w'],['e','r'],['t','y'],['u','i'],['o','p']]},
  {n:5,keys:[['a','s'],['d','f'],['g','h'],['j','k'],['l','enter']]},
- {n:5,keys:[['z','x'],['c','v'],['b','n'],['m',','],['.',null]]},
+ {n:5,keys:[['z','x'],['c','v'],['b','n'],['m',','],['.','backspace']]},
  {n:6,keys:[['ctrl',null],['shift',null],['meta',null],['space',null],
-            ['alt',null],['menu','backspace']]}
+            ['alt',null],['menu',null]]}
 ];
 const MODS=['ctrl','shift','alt','meta'];
 function lab(k){return LABELS[k]||k;}
