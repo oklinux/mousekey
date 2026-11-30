@@ -1372,7 +1372,10 @@ class Downloader(object):
     """多线程分段下载。服务器不支持 Range 时自动退回单线程。"""
 
     def __init__(self, url, output=None, threads=4, timeout=30,
-                 insecure=False, headers=None, auth=None):
+                 insecure=False, headers=None, auth=None,
+                 resume=True, retries=3):
+        self.resume = resume
+        self.retries = max(1, int(retries))
         self.auth = auth
         self.scheme = urllib.parse.urlparse(url).scheme or 'http'
         # URL 内嵌 user:pass 时自动提取，并从地址中去掉
@@ -1488,11 +1491,27 @@ class Downloader(object):
         if self.auth:
             headers['Authorization'] = 'Basic ' + base64.b64encode(
                 ('%s:%s' % self.auth).encode()).decode()
+        have = 0
+        if (self.resume and self.scheme in ('http', 'https') and self.range_ok
+                and os.path.exists(path)):
+            have = os.path.getsize(path)
+            if have >= self.total:
+                have = 0
+        if have > 0:
+            headers['Range'] = 'bytes=%d-' % have
+            print('  续传自 %s' % _human(have))
         req = urllib.request.Request(self.url, headers=headers)
         resp = self._opener().open(req, timeout=self.timeout)
         if not self.total:
-            self.total = int(resp.headers.get('Content-Length') or 0)
-        with open(path, 'wb') as f:
+            try:
+                self.total = int(resp.headers.get('Content-Range', '').split('/')[-1])
+            except Exception:
+                self.total = int(resp.headers.get('Content-Length') or 0)
+        mode = 'ab' if have > 0 else 'wb'
+        if have:
+            with self.lock:
+                self.done = have
+        with open(path, mode) as f:
             while True:
                 block = resp.read(65536)
                 if not block:
@@ -1501,6 +1520,65 @@ class Downloader(object):
                 with self.lock:
                     self.done += len(block)
         resp.close()
+
+    def _ftp(self, path):
+        """FTP 走 ftplib，大块传输；支持 REST 续传。"""
+        import ftplib
+        parsed = urllib.parse.urlparse(self.url)
+        host = parsed.hostname or ''
+        port = parsed.port or 21
+        if parsed.username:
+            user = urllib.parse.unquote(parsed.username)
+            pw = urllib.parse.unquote(parsed.password or '')
+        elif self.auth:
+            user, pw = self.auth
+        else:
+            user, pw = 'anonymous', 'anonymous@'
+        remote = urllib.parse.unquote(parsed.path.lstrip('/'))
+        ftp = ftplib.FTP()
+        ftp.connect(host, port, timeout=self.timeout)
+        ftp.login(user, pw)
+        ftp.voidcmd('TYPE I')
+        try:
+            size = ftp.size(remote)
+            if size:
+                self.total = size
+        except Exception:
+            pass
+        have = 0
+        if self.resume and os.path.exists(path) and self.total:
+            have = os.path.getsize(path)
+            if have >= self.total:
+                have = 0
+        if have > 0:
+            print('  续传自 %s' % _human(have))
+            with self.lock:
+                self.done = have
+        with open(path, 'ab' if have else 'wb') as f:
+            def cb(block):
+                f.write(block)
+                with self.lock:
+                    self.done += len(block)
+            try:
+                ftp.retrbinary('RETR ' + remote, cb, blocksize=262144,
+                               rest=have if have else None)
+            except TypeError:
+                ftp.retrbinary('RETR ' + remote, cb, blocksize=262144,
+                               rest=have)
+        ftp.quit()
+
+    def _retry(self, fn, *a):
+        last = None
+        for i in range(self.retries):
+            try:
+                return fn(*a)
+            except Exception as e:
+                last = e
+                if i + 1 < self.retries:
+                    print('  失败(%s)，%d 秒后重试 %d/%d' % (
+                        e, i + 1, i + 1, self.retries - 1))
+                    time.sleep(i + 1)
+        raise last
 
     def run(self):
         if not self.total and not self.range_ok:
@@ -1519,6 +1597,8 @@ class Downloader(object):
         try:
             if self.scheme == 'file':
                 self._copy_local(path)
+            elif self.scheme == 'ftp':
+                self._retry(self._ftp, path)
             elif self.range_ok and self.total >= 1024 * 1024 and self.threads > 1:
                 span = self.total // self.threads
                 ranges = []
@@ -1546,7 +1626,7 @@ class Downloader(object):
                 if self.errors:
                     raise RuntimeError('分段下载失败: %s' % self.errors[0])
             else:
-                self._single(path)
+                self._retry(self._single, path)
         finally:
             self._stop = True
             time.sleep(0.4)
@@ -1581,6 +1661,11 @@ def main():
     ap.add_argument('-o', '--output', help='下载保存文件名')
     ap.add_argument('-t', '--threads', type=int, default=4, help='下载线程数，默认 4')
     ap.add_argument('-u', '--auth', help='HTTP Basic 认证 用户:密码')
+    ap.add_argument('-r', '--resume', action='store_true', default=True,
+                    help='断点续传（默认开）')
+    ap.add_argument('--no-resume', dest='resume', action='store_false',
+                    help='关闭断点续传')
+    ap.add_argument('--retries', type=int, default=3, help='失败重试次数，默认 3')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
@@ -1589,7 +1674,8 @@ def main():
         try:
             auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
-                       insecure=args.insecure, auth=auth).run()
+                       insecure=args.insecure, auth=auth,
+                       resume=args.resume, retries=args.retries).run()
         except Exception as e:
             print('下载失败: %s' % e, file=sys.stderr)
             return 1
