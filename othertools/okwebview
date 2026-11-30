@@ -217,6 +217,11 @@ class HttpBackend:
     def shot(self, path):
         raise RuntimeError('http 后端不支持截图')
 
+    def wait(self, ms):
+        import time
+        time.sleep(max(0, int(ms)) / 1000.0)
+        return int(ms)
+
     def absolute(self, maybe_url):
         if not maybe_url:
             return self._url
@@ -576,6 +581,9 @@ class QtBackend:
     def url(self):
         return self._url
 
+    def wait(self, ms):
+        return self._send("wait %d" % max(1, int(ms)))
+
     def shot(self, path, delay_ms=500):
         if delay_ms:
             self._send("wait %d" % delay_ms)
@@ -715,6 +723,13 @@ class PyQtBackend:
 
     def url(self):
         return self.view.url().toString()
+
+    def wait(self, ms):
+        from PyQt5.QtCore import QEventLoop, QTimer
+        loop = QEventLoop()
+        QTimer.singleShot(max(1, int(ms)), loop.quit)
+        loop.exec_()
+        return int(ms)
 
     def shot(self, path, delay_ms=500):
         from PyQt5.QtCore import QEventLoop, QTimer
@@ -868,6 +883,12 @@ class GtkBackend:
 
     def url(self):
         return self._url
+
+    def wait(self, ms):
+        from gi.repository import GLib
+        GLib.timeout_add(max(1, int(ms)), self.Gtk.main_quit)
+        self.Gtk.main()
+        return int(ms)
 
     def shot(self, path, delay_ms=500):
         raise RuntimeError('GTK 后端暂不支持截图，请用 qt / pyqt')
@@ -1060,6 +1081,8 @@ def main():
     ap.add_argument('-b', '--backend', default='auto',
                     choices=['auto', 'qt', 'pyqt', 'gtk', 'http'])
     ap.add_argument('-g', '--gtk', action='store_true', help='等价 --backend gtk')
+    ap.add_argument('--wait', type=int, default=0,
+                    help='加载后等待毫秒数，再执行 --js/--shot（动态页面用）')
     ap.add_argument('--js', help='加载后执行的 JavaScript，打印结果后退出')
     ap.add_argument('--shot', help='加载后截图到指定路径')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
@@ -1084,6 +1107,8 @@ def main():
 
     if args.url:
         backend.open(args.url)
+        if args.wait:
+            backend.wait(args.wait)
         if args.js:
             print(backend.js(args.js))
             return 0

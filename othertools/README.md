@@ -277,6 +277,7 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 ./okwebview https://example.com                  # auto，进交互模式
 ./okwebview https://example.com --js "document.title"
 ./okwebview https://example.com --shot page.png   # qt / pyqt 支持截图
+./okwebview http://192.168.31.1 --wait 2000 --js "document.querySelectorAll('input').length"  # 动态页面先等 JS 跑完
 ./okwebview -b gtk http://192.168.31.1           # 强制 GTK（路由器这类 JS 登录页）
 ./okwebview -g http://192.168.31.1               # 等价写法
 ```
