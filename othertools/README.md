@@ -280,6 +280,7 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 ./okwebview http://192.168.31.1 --wait 2000 --js "document.querySelectorAll('input').length"  # 动态页面先等 JS 跑完
 ./okwebview -b gtk http://192.168.31.1           # 强制 GTK（路由器这类 JS 登录页）
 ./okwebview -g http://192.168.31.1               # 等价写法
+./okwebview -d https://mirrors.aliyun.com/ubuntu/ls-lR.gz -o t.gz -t 4
 ```
 
 交互命令（单字母即可，长名同样可用）：
@@ -297,6 +298,7 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 | s 文件 | 截图 |
 | p k=v | POST（http） |
 | k | Cookie（http） |
+| d URL [文件名] [线程数] | 多线程分段下载，纯标准库 |
 | w 毫秒 | 等待 |
 | b [qt\|pyqt\|gtk\|http] | 查看或切换后端 |
 | q | 退出 |

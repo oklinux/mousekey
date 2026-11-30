@@ -1136,7 +1136,7 @@ def search_url(keyword):
 ALIASES = {
     'o': 'open', 'j': 'js', 't': 'text', 'm': 'html', 'i': 'title',
     'u': 'url', 'f': 'forms', 'e': 'forms', 'g': 'search', 'l': 'links',
-    'v': 'fill', 'c': 'click',
+    'v': 'fill', 'c': 'click', 'd': 'download',
     's': 'shot', 'p': 'post', 'k': 'cookies', 'w': 'wait',
     'b': 'backend', 'q': 'quit', 'x': 'quit', 'h': 'help', '?': 'help',
 }
@@ -1253,6 +1253,20 @@ def repl(backend, cookie_file=None, insecure=False):
                 print(backend.shot(args[0] if args else 'okwebview.png'))
             elif cmd == 'post':
                 backend.post(args)
+            elif cmd in ('download', 'd'):
+                if not args:
+                    print('用法: d URL [文件名]')
+                else:
+                    target = args[0]
+                    if target.isdigit() and link_cache['items']:
+                        idx = int(target)
+                        if 1 <= idx <= len(link_cache['items']):
+                            target = link_cache['items'][idx - 1].get('href') or ''
+                    rest = args[1:]
+                    out = rest[0] if rest else None
+                    th = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 4
+                    Downloader(target, out, threads=th,
+                               insecure=insecure).run()
             elif cmd == 'wait':
                 print(backend.wait(int(args[0]) if args else 500))
             elif cmd == 'cookies':
@@ -1327,6 +1341,188 @@ def print_help():
  q       退出''')
 
 
+# =========================================================
+# 下载模块（纯标准库，多线程分段）
+# =========================================================
+
+import threading
+import time
+
+
+def _human(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return ('%.2f%s' % (n, unit)) if unit != 'B' else ('%d B' % n)
+        n /= 1024.0
+
+
+def _filename_from(url, headers=None):
+    if headers:
+        cd = headers.get('Content-Disposition') or ''
+        if 'filename=' in cd:
+            name = cd.split('filename=')[-1].strip().strip('"')
+            if name:
+                return os.path.basename(name)
+    name = os.path.basename(urllib.parse.urlparse(url).path)
+    name = urllib.parse.unquote(name) or 'download.bin'
+    return name
+
+
+class Downloader(object):
+    """多线程分段下载。服务器不支持 Range 时自动退回单线程。"""
+
+    def __init__(self, url, output=None, threads=4, timeout=30,
+                 insecure=False, headers=None):
+        self.url = url
+        self.output = output
+        self.threads = max(1, int(threads))
+        self.timeout = timeout
+        self.insecure = insecure
+        self.headers = {
+            'User-Agent': 'okwebview/1.2 (python downloader)',
+            'Accept-Encoding': 'identity',
+        }
+        if headers:
+            self.headers.update(headers)
+        self._ctx = ssl._create_unverified_context() if insecure else None
+        self.total = 0
+        self.range_ok = False
+        self.done = 0
+        self.lock = threading.Lock()
+        self.errors = []
+
+    # ---- HTTP ----
+    def _opener(self):
+        if self._ctx:
+            return urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=self._ctx))
+        return urllib.request.build_opener()
+
+    def probe(self):
+        req = urllib.request.Request(self.url, headers=dict(self.headers,
+                                                            **{'Range': 'bytes=0-0'}))
+        resp = self._opener().open(req, timeout=self.timeout)
+        status = resp.status
+        ctype = resp.headers.get('Content-Type', '')
+        if status == 206:
+            cr = resp.headers.get('Content-Range', '')
+            try:
+                self.total = int(cr.split('/')[-1])
+            except Exception:
+                self.total = 0
+            self.range_ok = self.total > 0
+        else:
+            self.total = int(resp.headers.get('Content-Length') or 0)
+            self.range_ok = False
+        if self.output is None:
+            self.output = _filename_from(self.url, resp.headers)
+        resp.close()
+        return self
+
+    def _progress(self, t0, base=0):
+        while not getattr(self, '_stop', False):
+            time.sleep(0.3)
+            with self.lock:
+                done = self.done
+            elapsed = max(1e-6, time.time() - t0)
+            speed = done / elapsed
+            if self.total:
+                pct = 100.0 * done / self.total
+                sys.stdout.write('\r  %5.1f%%  %s/%s  %s/s   ' % (
+                    pct, _human(done), _human(self.total), _human(speed)))
+            else:
+                sys.stdout.write('\r  %s  %s/s   ' % (_human(done), _human(speed)))
+            sys.stdout.flush()
+        sys.stdout.write('\n')
+
+    def _fetch_part(self, start, end, handle):
+        req = urllib.request.Request(
+            self.url,
+            headers=dict(self.headers, **{'Range': 'bytes=%d-%d' % (start, end)}))
+        resp = self._opener().open(req, timeout=self.timeout)
+        handle.seek(start)
+        while True:
+            block = resp.read(65536)
+            if not block:
+                break
+            handle.write(block)
+            with self.lock:
+                self.done += len(block)
+        resp.close()
+
+    def _single(self, path):
+        req = urllib.request.Request(self.url, headers=self.headers)
+        resp = self._opener().open(req, timeout=self.timeout)
+        if not self.total:
+            self.total = int(resp.headers.get('Content-Length') or 0)
+        with open(path, 'wb') as f:
+            while True:
+                block = resp.read(65536)
+                if not block:
+                    break
+                f.write(block)
+                with self.lock:
+                    self.done += len(block)
+        resp.close()
+
+    def run(self):
+        if not self.total and not self.range_ok:
+            self.probe()
+        path = self.output
+        t0 = time.time()
+        self.done = 0
+        self._stop = False
+        th = threading.Thread(target=self._progress, args=(t0,))
+        th.daemon = True
+        th.start()
+
+        try:
+            if self.range_ok and self.total >= 1024 * 1024 and self.threads > 1:
+                span = self.total // self.threads
+                ranges = []
+                for i in range(self.threads):
+                    start = i * span
+                    end = self.total - 1 if i == self.threads - 1 else (start + span - 1)
+                    if start <= end:
+                        ranges.append((start, end))
+                with open(path, 'wb') as f:
+                    f.truncate(self.total)
+
+                def worker(start, end):
+                    try:
+                        with open(path, 'r+b') as fh:
+                            self._fetch_part(start, end, fh)
+                    except Exception as e:
+                        with self.lock:
+                            self.errors.append(str(e))
+
+                ts = [threading.Thread(target=worker, args=r) for r in ranges]
+                for t in ts:
+                    t.start()
+                for t in ts:
+                    t.join()
+                if self.errors:
+                    raise RuntimeError('分段下载失败: %s' % self.errors[0])
+            else:
+                self._single(path)
+        finally:
+            self._stop = True
+            time.sleep(0.4)
+
+        size = os.path.getsize(path)
+        print('已保存 %s（%s，线程 %d）' % (path, _human(size),
+                                         self.threads if self.range_ok else 1))
+        return path
+
+
+def download(url, output=None, threads=4, insecure=False):
+    return Downloader(url, output, threads=threads, insecure=insecure).run()
+
+
+# =========================================================
+# 命令行
+# =========================================================
+
 def main():
     ap = argparse.ArgumentParser(description='SSH 下的轻量网页工具（Qt/PyQt/GTK/HTTP 自动选择）')
     ap.add_argument('url', nargs='?')
@@ -1339,9 +1535,21 @@ def main():
                     help='加载后等待毫秒数，再执行 --js/--shot（动态页面用）')
     ap.add_argument('--js', help='加载后执行的 JavaScript，打印结果后退出')
     ap.add_argument('--shot', help='加载后截图到指定路径')
+    ap.add_argument('-d', '--download', help='下载该 URL（多线程分段）')
+    ap.add_argument('-o', '--output', help='下载保存文件名')
+    ap.add_argument('-t', '--threads', type=int, default=4, help='下载线程数，默认 4')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
+
+    if args.download:
+        try:
+            Downloader(args.download, args.output, threads=args.threads,
+                       insecure=args.insecure).run()
+        except Exception as e:
+            print('下载失败: %s' % e, file=sys.stderr)
+            return 1
+        return 0
 
     if args.list_backends:
         st = backend_status()
