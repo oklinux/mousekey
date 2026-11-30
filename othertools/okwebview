@@ -1177,8 +1177,30 @@ def repl(backend, cookie_file=None, insecure=False):
             continue
         parts = line.split()
         cmd, args = parts[0], parts[1:]
+        numeric = cmd.isdigit()
         cmd = ALIASES.get(cmd, cmd)
         try:
+            if numeric:
+                n = int(cmd)
+                if link_cache['items'] is None:
+                    link_cache['items'] = backend.links() or []
+                items = link_cache['items']
+                if n == 0:
+                    if link_cache['items'] is None:
+                        link_cache['items'] = backend.links() or []
+                    link_cache['offset'] = print_links(items,
+                                                       link_cache['offset'])
+                elif 1 <= n <= len(items):
+                    href = items[n - 1].get('href') or ''
+                    if not href:
+                        print('该条没有网址')
+                    else:
+                        backend.open(href)
+                        link_cache['items'] = None
+                        link_cache['offset'] = 0
+                else:
+                    print('编号超出范围，共 %d 条' % len(items))
+                continue
             if cmd in ('quit', 'exit', 'q'):
                 break
             elif cmd in ('help', 'h', '?'):
@@ -1292,7 +1314,9 @@ def print_help():
  i       标题
  u       地址
  f       表单
- l / l 0 链接 / 下一批
+ l       链接列表
+ 数字    打开该编号链接
+ l 0     下一批
  v 选择器 值  填值
  c 选择器     点击
  s 文件  截图
