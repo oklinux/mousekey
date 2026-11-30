@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# okwebview: SSH 下使用的轻量交互式网页登录工具，仅依赖 Python 标准库。
-# 适合普通表单、简单后台、路由器页面；不执行 JavaScript，不渲染图片和排版。
+# okwebview: SSH 下使用的轻量交互式网页登录工具。
+# 默认仅依赖 Python 标准库；--gtk 模式通过 PyGObject/WebKitGTK 执行 JavaScript。
 
 import argparse
 import base64
@@ -346,13 +346,65 @@ class OkWebView:
   quit                      退出''')
 
 
+def run_gtk(url, js=None, timeout=15):
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('WebKit2', '4.0')
+    from gi.repository import Gtk, WebKit2, GLib
+
+    result = {'finished': False}
+
+    def print_js(source, finished, user_data=None):
+        try:
+            value = source.run_javascript_finish(finished).get_js_value()
+            if value.is_string():
+                print(value.to_string())
+            elif value.is_number():
+                print(value.to_double())
+            else:
+                print(value.to_string())
+        except Exception as e:
+            print('JS 错误: %s' % e)
+        Gtk.main_quit()
+
+    def on_load(webview, event):
+        if event != WebKit2.LoadEvent.FINISHED:
+            return
+        result['finished'] = True
+        print('URI: %s' % webview.get_uri())
+        print('标题: %s' % webview.get_title())
+        if js:
+            webview.run_javascript(js, None, print_js, None)
+        else:
+            GLib.idle_add(Gtk.main_quit)
+
+    win = Gtk.OffscreenWindow()
+    view = WebKit2.WebView()
+    win.add(view)
+    win.show_all()
+    view.connect('load-changed', on_load)
+    view.load_uri(url)
+    GLib.timeout_add_seconds(timeout, Gtk.main_quit)
+    Gtk.main()
+    if not result['finished']:
+        raise RuntimeError('GTK 页面加载超时')
+
+
 def main():
     parser = argparse.ArgumentParser(description='SSH 下的轻量交互式网页登录工具')
     parser.add_argument('url', nargs='?')
     parser.add_argument('-c', '--cookies', help='Cookie 文件路径')
     parser.add_argument('-k', '--insecure', action='store_true',
                         help='跳过 HTTPS 证书校验')
+    parser.add_argument('-g', '--gtk', action='store_true',
+                        help='使用 WebKitGTK 加载页面，可执行 JavaScript')
+    parser.add_argument('--js', help='GTK 模式页面加载后执行的 JavaScript')
     args = parser.parse_args()
+    if args.gtk:
+        if not args.url:
+            parser.error('--gtk 模式需要提供 URL')
+        run_gtk(args.url, args.js)
+        return
     view = OkWebView(args.cookies, args.insecure)
     if args.url:
         view.open(args.url)
