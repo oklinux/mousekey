@@ -298,7 +298,7 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 | s 文件 | 截图 |
 | p k=v | POST（http） |
 | k | Cookie（http） |
-| d URL [文件名] [线程数] | 多线程分段下载，纯标准库 |
+| d URL [文件名] [线程数] | 多线程分段下载（http/https/ftp/file），纯标准库 |
 | w 毫秒 | 等待 |
 | b [qt\|pyqt\|gtk\|http] | 查看或切换后端 |
 | q | 退出 |

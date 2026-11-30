@@ -1372,7 +1372,18 @@ class Downloader(object):
     """多线程分段下载。服务器不支持 Range 时自动退回单线程。"""
 
     def __init__(self, url, output=None, threads=4, timeout=30,
-                 insecure=False, headers=None):
+                 insecure=False, headers=None, auth=None):
+        self.auth = auth
+        self.scheme = urllib.parse.urlparse(url).scheme or 'http'
+        # URL 内嵌 user:pass 时自动提取，并从地址中去掉
+        parsed = urllib.parse.urlparse(url)
+        if parsed.username and not auth:
+            self.auth = (urllib.parse.unquote(parsed.username),
+                         urllib.parse.unquote(parsed.password or ''))
+            netloc = parsed.hostname or ''
+            if parsed.port:
+                netloc += ':%d' % parsed.port
+            url = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
         self.url = url
         self.output = output
         self.threads = max(1, int(threads))
@@ -1399,11 +1410,20 @@ class Downloader(object):
         return urllib.request.build_opener()
 
     def probe(self):
+        if self.scheme == 'file':
+            path = urllib.request.url2pathname(
+                urllib.parse.urlparse(self.url).path)
+            self.total = os.path.getsize(path)
+            self.range_ok = False
+            if self.output is None:
+                self.output = os.path.basename(path) or 'download.bin'
+            return self
+
         req = urllib.request.Request(self.url, headers=dict(self.headers,
                                                             **{'Range': 'bytes=0-0'}))
         resp = self._opener().open(req, timeout=self.timeout)
-        status = resp.status
-        ctype = resp.headers.get('Content-Type', '')
+        status = getattr(resp, 'status', None) or 200
+        headers = getattr(resp, 'headers', {}) or {}
         if status == 206:
             cr = resp.headers.get('Content-Range', '')
             try:
@@ -1412,10 +1432,10 @@ class Downloader(object):
                 self.total = 0
             self.range_ok = self.total > 0
         else:
-            self.total = int(resp.headers.get('Content-Length') or 0)
+            self.total = int(headers.get('Content-Length') or 0)
             self.range_ok = False
         if self.output is None:
-            self.output = _filename_from(self.url, resp.headers)
+            self.output = _filename_from(self.url, headers)
         resp.close()
         return self
 
@@ -1450,8 +1470,25 @@ class Downloader(object):
                 self.done += len(block)
         resp.close()
 
+    def _copy_local(self, path):
+        src = urllib.request.url2pathname(urllib.parse.urlparse(self.url).path)
+        if os.path.abspath(src) == os.path.abspath(path):
+            raise RuntimeError('源文件与目标文件相同')
+        with open(src, 'rb') as fi, open(path, 'wb') as fo:
+            while True:
+                block = fi.read(65536)
+                if not block:
+                    break
+                fo.write(block)
+                with self.lock:
+                    self.done += len(block)
+
     def _single(self, path):
-        req = urllib.request.Request(self.url, headers=self.headers)
+        headers = dict(self.headers)
+        if self.auth:
+            headers['Authorization'] = 'Basic ' + base64.b64encode(
+                ('%s:%s' % self.auth).encode()).decode()
+        req = urllib.request.Request(self.url, headers=headers)
         resp = self._opener().open(req, timeout=self.timeout)
         if not self.total:
             self.total = int(resp.headers.get('Content-Length') or 0)
@@ -1468,6 +1505,9 @@ class Downloader(object):
     def run(self):
         if not self.total and not self.range_ok:
             self.probe()
+        if self.scheme == 'file' and self.output is None:
+            self.output = os.path.basename(
+                urllib.request.url2pathname(urllib.parse.urlparse(self.url).path))
         path = self.output
         t0 = time.time()
         self.done = 0
@@ -1477,7 +1517,9 @@ class Downloader(object):
         th.start()
 
         try:
-            if self.range_ok and self.total >= 1024 * 1024 and self.threads > 1:
+            if self.scheme == 'file':
+                self._copy_local(path)
+            elif self.range_ok and self.total >= 1024 * 1024 and self.threads > 1:
                 span = self.total // self.threads
                 ranges = []
                 for i in range(self.threads):
@@ -1538,14 +1580,16 @@ def main():
     ap.add_argument('-d', '--download', help='下载该 URL（多线程分段）')
     ap.add_argument('-o', '--output', help='下载保存文件名')
     ap.add_argument('-t', '--threads', type=int, default=4, help='下载线程数，默认 4')
+    ap.add_argument('-u', '--auth', help='HTTP Basic 认证 用户:密码')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
 
     if args.download:
         try:
+            auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
-                       insecure=args.insecure).run()
+                       insecure=args.insecure, auth=auth).run()
         except Exception as e:
             print('下载失败: %s' % e, file=sys.stderr)
             return 1
