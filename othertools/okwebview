@@ -966,17 +966,28 @@ def create_backend(name='auto', cookie_file=None, insecure=False, verbose=False)
 # 统一命令层
 # =========================================================
 
-def do_forms(backend):
-    for f in backend.forms() or []:
+def do_forms(backend, show_hidden=False):
+    """窄屏友好输出：一行一个元素，默认跳过 hidden。"""
+    items = backend.forms() or []
+    total = 0
+    for f in items:
         if 'fields' in f:
-            print('表单 %s: %s %s' % (f.get('index'), f.get('method'),
-                                     f.get('action')))
+            print('表单%s %s' % (f.get('index'), f.get('method')))
             for fl in f['fields']:
-                print('  %s [%s] value=%s' % (fl['name'], fl['type'], fl['value']))
-        else:
-            print('%-8s %-10s id=%-16s placeholder=%s' % (
-                f.get('tag'), f.get('type'), f.get('id') or '-',
-                f.get('placeholder') or '-'))
+                if fl['type'] == 'hidden' and not show_hidden:
+                    continue
+                total += 1
+                print('%d %s %s' % (total, fl['type'], fl['name']))
+            continue
+        if f.get('type') == 'hidden' and not show_hidden:
+            continue
+        total += 1
+        label = f.get('id') or f.get('name') or f.get('placeholder') or ''
+        line = '%d %s %s' % (total, f.get('type') or f.get('tag'), label)
+        print(line.rstrip())
+    if not total:
+        print('没有可见输入元素')
+
 
 
 def do_links(backend, limit=30):
@@ -1088,7 +1099,7 @@ def repl(backend, cookie_file=None, insecure=False):
             elif cmd == 'url':
                 print(backend.url())
             elif cmd == 'forms':
-                do_forms(backend)
+                do_forms(backend, show_hidden=bool(args))
             elif cmd == 'links':
                 do_links(backend)
             elif cmd == 'fill':
@@ -1141,7 +1152,11 @@ def repl(backend, cookie_file=None, insecure=False):
                         except Exception as e:
                             print('重新加载失败: %s' % e)
             else:
-                print('未知命令，输入 help')
+                hint = ALIASES.get(cmd[:1])
+                if hint:
+                    print('未知命令，是不是要输入 %s' % cmd[:1])
+                else:
+                    print('未知命令，? 看帮助')
         except Exception as e:
             print('错误: %s' % e)
 
