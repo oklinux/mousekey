@@ -314,11 +314,14 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 ./okwebview -d https://example.com/xxx.torrent -o .    # 在线种子
 ./okwebview -d ./xxx.torrent --bt-peer 1.2.3.4:6881    # 手动补 peer
 ./okwebview -d ./xxx.torrent --bt-pieces 5            # 只下前 5 个分片（测试）
+./okwebview -d "magnet:?xt=urn:btih:..." -o .          # 磁力链接（DHT 取元数据）
+./okwebview -d ./xxx.torrent --bt-seed 300             # 下完后继续做种 300 秒
+./okwebview -d ./xxx.torrent --no-dht                  # 只用 tracker/手动 peer
 ```
 
-支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、TCP 直连对等、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传。
+支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、WebSocket(`ws/wss`) tracker、TCP 直连对等、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传；BEP 5 DHT（节点引导、get_peers 迭代查找、announce_peer、被动应答）；BEP 9/10 扩展协议与磁力链接取元数据；BEP 11 PEX（接收并在做种连接里下发）；BEP 14 LSD 组播发现；被动监听端口做种上传（含 bitfield、request 应答、ut_metadata 下发）。
 
-已知限制：不支持 magnet（需要 DHT 与 BEP 9 元数据交换）；不做出种；不含 DHT/PEX/LPD，只能靠 tracker 与手动 peer 发现节点。
+已知限制：DHT 只走 IPv4；不做全量 DHT 爬虫；LSD 只做 IPv4 组播 239.192.152.143:6771；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走的是纯文本 announce，未在真实服务上验证过。
 
 互通情况：已与 Transmission 2.94 实测互通（5MB/20 分片单文件种子，4 线程下载完成后整文件 SHA1 与源一致）。针对其回包省略 length 字段的情况做了自适应解析，并给每条连接分配独立 peer id 避免被对端按重复 ID 断开。
 
