@@ -966,6 +966,94 @@ def create_backend(name='auto', cookie_file=None, insecure=False, verbose=False)
 # 统一命令层
 # =========================================================
 
+FORM_FIELDS_JS = '''(function(){
+var els=document.querySelectorAll('input,select,textarea,button'), r=[];
+for(var i=0;i<els.length;i++){
+  var x=els[i];
+  if(x.type=='hidden') continue;
+  var rc=x.getBoundingClientRect();
+  if(rc.width<2||rc.height<2) continue;
+  if(x.tagName=='TEXTAREA' && (x.value||'').length>40) continue;
+  var idx=r.length;
+  x.setAttribute('data-okf', idx);
+  r.push({idx:idx, tag:x.tagName.toLowerCase(), type:(x.type||'').toLowerCase(),
+    name:x.name||'', id:x.id||'', ph:x.placeholder||'',
+    val:(x.value||'').slice(0,40)});
+}
+return r;})()'''
+
+
+def _fill_script(selector, value):
+    import json
+    return ("(function(){var e=document.querySelector(%s);if(!e)return 'not found';"
+            "e.focus();e.value=%s;"
+            "e.dispatchEvent(new Event('input',{bubbles:true}));"
+            "e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok';})()"
+            % (json.dumps(selector), json.dumps(value)))
+
+
+def do_form_mode(backend):
+    """引导式表单：逐项询问，最后询问是否提交。"""
+    fields = _js_json(backend, FORM_FIELDS_JS) or []
+    if not fields:
+        print('页面上没有可填写的元素')
+        return
+
+    fills = []
+    submits = []
+    print('发现 %d 个可填项' % len(fields))
+    for f in fields:
+        kind = f.get('type') or f.get('tag')
+        label = f.get('id') or f.get('name') or f.get('ph') or ''
+        tag = '%s %s' % (kind, label)
+        if kind in ('submit', 'button', 'reset', 'image'):
+            submits.append(f)
+            continue
+        try:
+            ans = input('%s（回车跳过）: ' % tag).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if ans:
+            fills.append((f, ans))
+
+    for f, ans in fills:
+        backend.js(_fill_script('[data-okf="%d"]' % f['idx'], ans))
+        print('已填 %s = %s' % (f.get('id') or f.get('name') or f.get('tag'), ans))
+
+    if not fills:
+        print('没有填写内容')
+        return
+
+    if not submits:
+        try:
+            ans = input('提交? (y/n): ').strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ans not in ('y', 'yes'):
+            print('未提交')
+            return
+        backend.js("(function(){var e=document.querySelector('[data-okf=\"0\"]');"
+                   "var f=(e&&e.form)||document.querySelector('form');"
+                   "if(!f)return 'noform';"
+                   "if(f.requestSubmit){f.requestSubmit();}else{f.submit();}return 'ok';})()")
+        print('已提交')
+        return
+
+    for b in submits:
+        label = b.get('id') or b.get('name') or ''
+        try:
+            ans = input('提交 %s? (y/n): ' % (label or b.get('type'))).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if ans in ('y', 'yes'):
+            backend.js("(function(){var e=document.querySelector('[data-okf=\"%d\"]');"
+                       "if(!e)return 'not found';e.click();return 'ok';})()" % b['idx'])
+            print('已点击 %s' % (label or b.get('type')))
+            return
+    print('未提交')
+
+
 def do_forms(backend, show_hidden=False):
     """窄屏友好输出：一行一个元素，默认跳过 hidden。"""
     items = backend.forms() or []
@@ -1099,7 +1187,7 @@ def repl(backend, cookie_file=None, insecure=False):
             elif cmd == 'url':
                 print(backend.url())
             elif cmd == 'forms':
-                do_forms(backend, show_hidden=bool(args))
+                do_form_mode(backend)
             elif cmd == 'links':
                 do_links(backend)
             elif cmd == 'fill':
