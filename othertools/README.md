@@ -307,6 +307,19 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 
 交互里 `d URL [文件名] [线程数]`，也可以 `d 编号` 下链接列表里的那一条。多线程分段时目标文件已存在会直接重下（分段位置未知），要续传就用单线程。
 
+#### BitTorrent（纯标准库，不依赖 libtorrent）
+
+```bash
+./okwebview -d ./xxx.torrent -o ./download            # 本地种子
+./okwebview -d https://example.com/xxx.torrent -o .    # 在线种子
+./okwebview -d ./xxx.torrent --bt-peer 1.2.3.4:6881    # 手动补 peer
+./okwebview -d ./xxx.torrent --bt-pieces 5            # 只下前 5 个分片（测试）
+```
+
+支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、TCP 直连对等、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传。
+
+已知限制：不支持 magnet（需要 DHT 与 BEP 9 元数据交换）；不做出种；对 Transmission 2.94 的对等协议互通还没调通（自建 seeder 与 webseed 路径验证通过）。
+
 交互命令（单字母即可，长名同样可用）：
 
 | 键 | 作用 |

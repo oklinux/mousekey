@@ -17,6 +17,7 @@ import html
 import http.cookiejar
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -1265,8 +1266,11 @@ def repl(backend, cookie_file=None, insecure=False):
                     rest = args[1:]
                     out = rest[0] if rest else None
                     th = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 4
-                    Downloader(target, out, threads=th,
-                               insecure=insecure).run()
+                    if is_torrent(target):
+                        run_bt(target, out or '.', th, insecure, 0)
+                    else:
+                        Downloader(target, out, threads=th,
+                                   insecure=insecure).run()
             elif cmd == 'wait':
                 print(backend.wait(int(args[0]) if args else 500))
             elif cmd == 'cookies':
@@ -1637,8 +1641,669 @@ class Downloader(object):
         return path
 
 
+def parse_peers(text):
+    out = []
+    for item in (text or '').replace(';', ',').split(','):
+        item = item.strip()
+        if not item:
+            continue
+        if ':' in item:
+            host, port = item.rsplit(':', 1)
+            out.append((host.strip('[]'), int(port)))
+    return out
+
+
+def is_torrent(target):
+    low = target.lower()
+    return low.endswith('.torrent') or low.startswith('magnet:')
+
+
+def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
+           peers_extra=None):
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    """source 可以是本地 .torrent 路径、http(s) 上的 .torrent URL。"""
+    data = None
+    if source.lower().endswith('.torrent') and not source.startswith(('http', 'ftp')):
+        with open(source, 'rb') as f:
+            data = f.read()
+    elif source.startswith(('http://', 'https://')):
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+            if insecure else urllib.request.build_opener())
+        resp = opener.open(source, timeout=30)
+        data = resp.read()
+        resp.close()
+    elif source.startswith('magnet:'):
+        raise BTError('magnet 需要 DHT 支持，暂不可用；请先取得 .torrent 文件')
+    else:
+        raise BTError('无法识别的 torrent 来源: %s' % source)
+    client = BTClient(data, out_dir=out_dir, threads=threads,
+                      insecure=insecure, limit_pieces=limit_pieces or None,
+                      peers_extra=peers_extra)
+    client.download()
+    return 0
+
+
 def download(url, output=None, threads=4, insecure=False):
     return Downloader(url, output, threads=threads, insecure=insecure).run()
+
+
+# =========================================================
+# BitTorrent（纯标准库：.torrent + tracker + 直连对等 + webseed）
+# =========================================================
+
+import collections
+import random
+import struct
+
+
+class BTError(Exception):
+    pass
+
+
+def bdecode(data, _depth=0):
+    """最小 bencode 解码器，返回 (值, 消费字节数)。"""
+    if isinstance(data, str):
+        data = data.encode('latin-1')
+
+    def parse(i, depth):
+        if depth > 64:
+            raise BTError('bencode 嵌套过深')
+        c = data[i:i + 1]
+        if c == b'i':
+            j = data.index(b'e', i)
+            return int(data[i + 1:j]), j + 1
+        if c == b'l':
+            i += 1
+            out = []
+            while data[i:i + 1] != b'e':
+                v, i = parse(i, depth + 1)
+                out.append(v)
+            return out, i + 1
+        if c == b'd':
+            i += 1
+            out = {}
+            while data[i:i + 1] != b'e':
+                k, i = parse(i, depth + 1)
+                v, i = parse(i, depth + 1)
+                out[k] = v
+            return out, i + 1
+        if c.isdigit():
+            j = data.index(b':', i)
+            n = int(data[i:j])
+            return data[j + 1:j + 1 + n], j + 1 + n
+        raise BTError('不是 bencode 数据: %r' % data[i:i + 20])
+
+    return parse(0, _depth)
+
+
+def bencode(obj):
+    if isinstance(obj, bool):
+        raise BTError('bencode 不支持 bool')
+    if isinstance(obj, int):
+        return b'i%de' % obj
+    if isinstance(obj, bytes):
+        return b'%d:%s' % (len(obj), obj)
+    if isinstance(obj, str):
+        return bencode(obj.encode())
+    if isinstance(obj, (list, tuple)):
+        return b'l' + b''.join(bencode(x) for x in obj) + b'e'
+    if isinstance(obj, dict):
+        out = b''
+        for k in sorted(obj.keys(), key=lambda x: x if isinstance(x, bytes) else str(x).encode()):
+            out += bencode(k) + bencode(obj[k])
+        return b'd' + out + b'e'
+    raise BTError('无法 bencode 的类型 %r' % type(obj))
+
+
+def _bt_exact(sock, n):
+    buf = b''
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise BTError('对端断开')
+        buf += chunk
+    return buf
+
+
+def _bt_msg(sock, op, payload=b''):
+    return struct.pack('>I', len(payload) + 1) + bytes([op]) + payload
+
+
+def _bt_read(sock, timeout):
+    """读一条消息，返回 (消息号, 载荷)；keepalive 为 (None, b'')。"""
+    sock.settimeout(timeout)
+    ln = struct.unpack('>I', _bt_exact(sock, 4))[0]
+    if ln == 0:
+        return None, b''
+    if ln > 1024 * 1024:
+        raise BTError('消息过大')
+    body = _bt_exact(sock, ln)
+    return body[0], body[1:]
+
+
+class BTClient(object):
+    """单个 torrent 下载。tracker 拿 peer 列表，直连拉 piece，sha1 校验，webseed 兜底。"""
+
+    def __init__(self, source, out_dir='.', threads=6, timeout=30,
+                 limit_pieces=None, insecure=False, verbose=True, port=None,
+                 peers_extra=None, resume=True):
+        self.out_dir = out_dir
+        self.threads = max(1, int(threads))
+        self.timeout = timeout
+        self.limit_pieces = limit_pieces
+        self.insecure = insecure
+        self.verbose = verbose
+        self.port = port or random.randint(6881, 6889)
+        self.peer_id = b'-OK0001-' + ''.join(
+            random.choice('0123456789abcdef') for _ in range(12)).encode()
+        self.done = 0
+        self.lock = threading.Lock()
+        self.queue = collections.deque()
+        self.resume = resume
+        self.peers_extra = list(peers_extra or [])
+        self.dead = set()
+        self.pfail = {}
+        self._rr = 0
+        self.peer_hits = 0
+        self.webseed_hits = 0
+        self.bad_hash = 0
+        self.errors = []
+        self._stop = False
+        self._ctx = ssl._create_unverified_context() if insecure else None
+        data = source
+        if isinstance(source, str) and os.path.exists(source):
+            with open(source, 'rb') as f:
+                data = f.read()
+        if isinstance(data, str):
+            data = data.encode('latin-1')
+        self._load(data)
+
+    # ---------- 元数据 ----------
+    def _load(self, data):
+        meta, _ = bdecode(data)
+        if not isinstance(meta, dict) or b'info' not in meta:
+            raise BTError('缺少 info，不是有效 torrent')
+        info = meta[b'info']
+        self.info = info
+        self.meta = meta
+        self.name = info.get(b'name', b'download').decode('utf-8', 'replace')
+        self.piece_len = int(info[b'piece length'])
+        raw = info[b'pieces']
+        self.pieces = [raw[i:i + 20] for i in range(0, len(raw), 20)]
+        if not self.pieces:
+            raise BTError('pieces 为空')
+        self.n_pieces = len(self.pieces)
+        self.files = []
+        if b'files' in info:
+            off = 0
+            for f in info[b'files']:
+                parts = [p.decode('utf-8', 'replace') for p in f[b'path']]
+                rel = os.path.join(self.name, *(parts or ['part%d' % off]))
+                ln = int(f[b'length'])
+                self.files.append((rel, off, ln))
+                off += ln
+            self.total = off
+        else:
+            self.total = int(info[b'length'])
+            self.files.append((self.name, 0, self.total))
+        self.infohash = hashlib.sha1(bencode(info)).digest()
+        self.announce_urls = []
+        meta_l = dict((k.lower(), v) for k, v in meta.items())
+        al = meta_l.get(b'announce-list')
+        if al:
+            for tier in al:
+                if isinstance(tier, list):
+                    self.announce_urls.extend(u.decode('utf-8', 'replace') for u in tier)
+                else:
+                    self.announce_urls.append(tier.decode('utf-8', 'replace'))
+        if meta_l.get(b'announce'):
+            self.announce_urls.insert(0, meta_l[b'announce'].decode('utf-8', 'replace'))
+
+    def piece_length(self, idx):
+        return min(self.piece_len, self.total - idx * self.piece_len)
+
+    # ---------- tracker ----------
+    def _announce_one(self, url):
+        q = urllib.parse.urlencode({
+            'info_hash': self.infohash,
+            'peer_id': self.peer_id,
+            'port': str(self.port),
+            'uploaded': '0',
+            'downloaded': str(self.done),
+            'left': str(max(0, self.total - self.done)),
+            'compact': '1',
+            'event': 'started',
+        })
+        sep = '&' if '?' in url else '?'
+        req = urllib.request.Request(url + sep + q,
+                                     headers={'User-Agent': 'okwebview/1.3 BT'})
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ctx))
+            if self._ctx else urllib.request.build_opener())
+        resp = opener.open(req, timeout=self.timeout)
+        body = resp.read()
+        resp.close()
+        print('  tracker 返回 %d 字节' % len(body))
+        data, _ = bdecode(body)
+        out = []
+        if data.get(b'failure reason'):
+            raise BTError(data[b'failure reason'].decode('utf-8', 'replace'))
+        peers = data.get(b'peers', b'')
+        if isinstance(peers, bytes):
+            for i in range(0, len(peers) - 5, 6):
+                ip = socket.inet_ntoa(peers[i:i + 4])
+                port = struct.unpack('>H', peers[i + 4:i + 6])[0]
+                if 0 < port < 65536:
+                    out.append((ip, port))
+        elif isinstance(peers, list):
+            for p in peers:
+                ip = p.get(b'ip', b'').decode('utf-8', 'replace')
+                port = int(p.get(b'port', 0))
+                if ip and port:
+                    out.append((ip, port))
+        return out
+
+    def _announce_udp(self, url):
+        """BEP 15 UDP tracker。"""
+        pu = urllib.parse.urlparse(url)
+        host, port = pu.hostname, pu.port or 6969
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(min(self.timeout, 6))
+        try:
+            tid = random.getrandbits(32)
+            for _ in range(2):
+                sock.sendto(struct.pack('>QII', 0x41727101980, 0, tid), (host, port))
+                try:
+                    data, _ = sock.recvfrom(4096)
+                    break
+                except socket.timeout:
+                    continue
+            else:
+                raise BTError('udp 连接超时')
+            act, rtid, cid = struct.unpack('>IIQ', data[:16])
+            if act != 0 or rtid != tid:
+                raise BTError('udp connect 响应异常')
+            pid = self.peer_id
+            left = max(0, self.total - self.done)
+            req = struct.pack('>QII20s20sQQQIIIiH', cid, 1, tid, self.infohash,
+                              pid, self.done, left, 0, 2, 0,
+                              random.getrandbits(32), -1, self.port)
+            sock.sendto(req, (host, port))
+            deadline = time.time() + self.timeout
+            while True:
+                data, _ = sock.recvfrom(8192)
+                act, rtid, interval, leech, seed = struct.unpack('>IIIII', data[:20])
+                if act == 1 and rtid == tid:
+                    break
+                if time.time() > deadline:
+                    raise BTError('udp announce 超时')
+            out = []
+            body = data[20:]
+            for i in range(0, len(body) - 5, 6):
+                ip = socket.inet_ntoa(body[i:i + 4])
+                prt = struct.unpack('>H', body[i + 4:i + 6])[0]
+                if 0 < prt < 65536:
+                    out.append((ip, prt))
+            return out
+        finally:
+            sock.close()
+
+    def announce(self):
+        peers = []
+        for url in self.announce_urls[:6]:
+            try:
+                if url.startswith('udp://'):
+                    got = self._announce_udp(url)
+                elif url.startswith('ws'):
+                    print('  跳过 WebSocket tracker: %s' % url[:60])
+                    continue
+                else:
+                    got = self._announce_one(url)
+            except Exception as e:
+                print('  tracker 失败: %s' % e)
+                continue
+            print('  %s → %d 个 peer' % (url.split('/')[2] if '//' in url else url, len(got)))
+            peers.extend(got)
+        seen, uniq = set(), []
+        for p in peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        return uniq
+
+    # ---------- webseed ----------
+    def webseeds(self):
+        ul = self.meta.get(b'url-list')
+        if not ul:
+            return []
+        if isinstance(ul, bytes):
+            ul = [ul]
+        out = []
+        for x in ul:
+            base = (x.decode('utf-8', 'replace') if isinstance(x, bytes) else x).rstrip('/')
+            if len(ul) > 1 and len(self.files) == len(ul):
+                out.append(base)          # 每文件一条 URL
+            elif base.rstrip('/').rsplit('/', 1)[-1] == self.name:
+                out.append(base)          # url-list 已指到文件本身
+            else:
+                out.append(base + '/' + urllib.parse.quote(self.name))
+        return out
+
+    # ---------- 写盘 ----------
+    def prepare(self):
+        os.makedirs(self.out_dir, exist_ok=True)
+        for rel, foff, flen in self.files:
+            path = os.path.join(self.out_dir, rel)
+            d = os.path.dirname(path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            if not os.path.exists(path):
+                with open(path, 'wb') as f:
+                    f.truncate(flen)
+            elif os.path.getsize(path) > flen:
+                with open(path, 'r+b') as f:
+                    f.truncate(flen)
+
+    def _read_piece(self, idx, length):
+        a = idx * self.piece_len
+        b = a + length
+        buf = bytearray(length)
+        for rel, foff, flen in self.files:
+            s0, s1 = max(a, foff), min(b, foff + flen)
+            if s0 < s1:
+                with open(os.path.join(self.out_dir, rel), 'rb') as f:
+                    f.seek(s0 - foff)
+                    buf[s0 - a:s1 - a] = f.read(s1 - s0)
+        return bytes(buf)
+
+    def _write_piece(self, idx, data):
+        a = idx * self.piece_len
+        b = a + len(data)
+        for rel, foff, flen in self.files:
+            s0, s1 = max(a, foff), min(b, foff + flen)
+            if s0 < s1:
+                with open(os.path.join(self.out_dir, rel), 'r+b') as f:
+                    f.seek(s0 - foff)
+                    f.write(data[s0 - a:s1 - a])
+
+    # ---------- 取 piece ----------
+    def _next_peer(self):
+        with self.lock:
+            alive = [p for p in self.peers if p not in self.dead]
+            if not alive:
+                return None
+            self._rr += 1
+            return alive[self._rr % len(alive)]
+
+    def _peer_fail(self, peer):
+        if peer is None:
+            return
+        with self.lock:
+            self.pfail[peer] = self.pfail.get(peer, 0) + 1
+            if self.pfail[peer] >= 3:
+                self.dead.add(peer)
+
+    def _connect_peer(self, peer, timeout):
+        """建一条对等连接并完成握手，返回 (sock, 是否已 unchoke)。"""
+        sock = socket.create_connection(peer, max(3, min(timeout, 12)))
+        try:
+            sock.settimeout(timeout)
+            sock.sendall(b'\x13BitTorrent protocol' + b'\x00' * 8 +
+                         self.infohash + self.peer_id)
+            hi = _bt_exact(sock, 68)
+            if hi[1:20] != b'BitTorrent protocol':
+                raise BTError('握手格式不对')
+            if hi[28:48] != self.infohash:
+                raise BTError('infohash 不匹配')
+            sock.sendall(_bt_msg(sock, 2))              # interested
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                mid, payload = _bt_read(sock, max(1, deadline - time.time()))
+                if mid is None:
+                    continue
+                if mid == 1:
+                    return sock
+                if mid == 0:
+                    raise BTError('被 choke')
+            raise BTError('等待 unchoke 超时')
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                pass
+            raise
+
+    def _peer_piece(self, sock, idx, length, timeout, window=8):
+        """在已 unchoke 的连接上拉一个完整分片。"""
+        got = []
+        outstanding = 0
+        want = {}
+
+        def gaps():
+            out, a = [], 0
+            for b, d in sorted(got, key=lambda x: x[0]):
+                if b > a:
+                    out.append((a, b))
+                a = max(a, b + len(d))
+            if a < length:
+                out.append((a, length))
+            return out
+
+        while True:
+            need = gaps()
+            while need and outstanding < window:
+                st, en = need[0]
+                size = min(16384, en - st)
+                sock.sendall(_bt_msg(sock, 6, struct.pack('>III', idx, st, size)))
+                want[st] = size
+                outstanding += 1
+                need = ([(st + size, en)] + need[1:]) if st + size < en else need[1:]
+            if not need and outstanding == 0:
+                break
+            mid, payload = _bt_read(sock, timeout)
+            if mid is None:
+                continue
+            if mid == 0:
+                raise BTError('被 choke')
+            if mid == 7:
+                if len(payload) < 8:
+                    continue
+                pidx = struct.unpack('>I', payload[:4])[0]
+                begin = struct.unpack('>I', payload[4:8])[0]
+                rest = payload[8:]
+                size = want.pop(begin, None)
+                data = rest
+                if len(rest) >= 4:
+                    dlen = struct.unpack('>I', rest[:4])[0]
+                    body = rest[4:]
+                    if size is not None and len(body) == size:
+                        data = body        # 标准 12 字节头
+                    elif size is not None and len(rest) == size:
+                        data = rest        # 对端省略长度字段
+                    elif dlen == len(body):
+                        data = body
+                    else:
+                        data = body
+                if pidx == idx and data:
+                    got.append((begin, data))
+                outstanding = max(0, outstanding - 1)
+        if not got:
+            raise BTError('piece 没有收到任何块')
+        buf = bytearray(length)
+        for b, d in got:
+            buf[b:b + len(d)] = d
+        return bytes(buf)
+
+    def _webseed_piece(self, base, idx, length):
+        off = idx * self.piece_len
+        req = urllib.request.Request(base,
+                                     headers={'Range': 'bytes=%d-%d' % (off, off + length - 1),
+                                              'User-Agent': 'okwebview/1.3 BT'})
+        opener = (urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=self._ctx))
+            if self._ctx else urllib.request.build_opener())
+        resp = opener.open(req, timeout=self.timeout)
+        status = getattr(resp, 'status', 200)
+        data = resp.read()
+        resp.close()
+        if len(data) > length:
+            if status == 206:
+                return data
+            # 服务器忽略 Range 时直接切出需要的片段
+            return data[off:off + length]
+        return data
+
+    # ---------- 主流程 ----------
+    def download(self):
+        self.prepare()
+        skip = 0
+        self.have = set()
+        if self.resume:
+            for idx in range(self.n_pieces):
+                ln = self.piece_length(idx)
+                try:
+                    ok = hashlib.sha1(self._read_piece(idx, ln)).digest() == self.pieces[idx]
+                except Exception:
+                    ok = False
+                if ok:
+                    with self.lock:
+                        self.done += ln
+                    self.have.add(idx)
+                    skip += 1
+            if skip:
+                print('  已有 %d/%d 个分片完整，跳过' % (skip, self.n_pieces))
+        self.queue = collections.deque(
+            i for i in range(self.n_pieces) if i not in self.have)
+
+        print('torrent: %s' % self.name)
+        print('  总大小 %s  分片 %d × %s' % (
+            _human(self.total), self.n_pieces, _human(self.piece_len)))
+        print('  infohash %s' % self.infohash.hex())
+        self.peers = self.announce() if self.announce_urls else []
+        for p in self.peers_extra:
+            if p not in self.peers:
+                self.peers.append(p)
+        if self.peers_extra:
+            print('  手动 peer: %s' % ', '.join('%s:%d' % p for p in self.peers_extra))
+        self.seeds = self.webseeds()
+        peers, seeds = self.peers, self.seeds
+        if self.limit_pieces:
+            self.queue = collections.deque(range(min(self.limit_pieces, self.n_pieces)))
+        if seeds:
+            print('  webseed %d 个: %s' % (len(seeds), seeds[0]))
+        if not peers and not seeds:
+            raise BTError('没有可用 peer，也没有 webseed')
+        if self.verbose:
+            print('  启动 %d 个下载线程' % self.threads)
+
+        t0 = time.time()
+        stop_prog = threading.Event()
+
+        def progress():
+            while not stop_prog.is_set():
+                time.sleep(0.3)
+                with self.lock:
+                    done = self.done
+                el = max(1e-6, time.time() - t0)
+                pct = 100.0 * done / self.total if self.total else 0
+                sys.stdout.write('\r  %5.1f%%  %s/%s  %s/s  peer %d  web %d  ' % (
+                    pct, _human(done), _human(self.total),
+                    _human(done / el), self.peer_hits, self.webseed_hits))
+                sys.stdout.flush()
+            sys.stdout.write('\n')
+
+        pt = threading.Thread(target=progress)
+        pt.daemon = True
+        pt.start()
+
+        def store(idx, data):
+            ln = self.piece_length(idx)
+            if hashlib.sha1(data).digest() != self.pieces[idx]:
+                self.bad_hash += 1
+                raise BTError('sha1 不符')
+            self._write_piece(idx, data)
+            with self.lock:
+                self.done += ln
+
+        def worker():
+            sock, peer = None, None
+            while not self._stop:
+                with self.lock:
+                    if not self.queue:
+                        if sock:
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                        return
+                    idx = self.queue.popleft()
+                ln = self.piece_length(idx)
+                ok = False
+                for attempt in range(3):
+                    if ok:
+                        break
+                    if sock is None:
+                        peer = self._next_peer()
+                        if peer is not None:
+                            try:
+                                sock = self._connect_peer(peer, self.timeout)
+                            except Exception as e:
+                                self.errors.append('连接 %s:%d 失败: %s' % (peer[0], peer[1], e))
+                                self._peer_fail(peer)
+                                sock, peer = None, None
+                    if sock is not None:
+                        try:
+                            data = self._peer_piece(sock, idx, ln, min(self.timeout, 15))
+                            store(idx, data)
+                            with self.lock:
+                                self.peer_hits += 1
+                                self.pfail.pop(peer, None)
+                            ok = True
+                            continue
+                        except Exception as e:
+                            self.errors.append('peer %s:%d: %s' % (peer[0], peer[1], e))
+                            try:
+                                sock.close()
+                            except Exception:
+                                pass
+                            sock, peer = None, None
+                            self._peer_fail(peer)
+                    for base in self.seeds:
+                        try:
+                            data = self._webseed_piece(base, idx, ln)
+                            store(idx, data)
+                            with self.lock:
+                                self.webseed_hits += 1
+                            ok = True
+                            break
+                        except Exception as e:
+                            self.errors.append('webseed: %s' % e)
+                    if not ok:
+                        time.sleep(0.5)
+                if not ok:
+                    with self.lock:
+                        self.queue.append(idx)
+
+        try:
+            ts = [threading.Thread(target=worker) for _ in range(self.threads)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+        finally:
+            stop_prog.set()
+            time.sleep(0.4)
+
+        if self.queue:
+            print('  失败样例: %s' % (self.errors[:3],))
+            raise BTError('还有 %d 个分片没下完' % len(self.queue))
+        self.bad_ok = True
+        print('完成 %s，保存到 %s' % (self.name, os.path.abspath(self.out_dir)))
+        return self.out_dir
 
 
 # =========================================================
@@ -1666,12 +2331,19 @@ def main():
     ap.add_argument('--no-resume', dest='resume', action='store_false',
                     help='关闭断点续传')
     ap.add_argument('--retries', type=int, default=3, help='失败重试次数，默认 3')
+    ap.add_argument('--bt-pieces', type=int, default=0,
+                    help='BT 只下前 N 个分片（测试用，0 为全部）')
+    ap.add_argument('--bt-peer', help='手动指定 peer，ip:port[,ip:port]')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
 
     if args.download:
         try:
+            if is_torrent(args.download):
+                return run_bt(args.download, args.output or '.', args.threads,
+                              args.insecure, args.bt_pieces,
+                              parse_peers(args.bt_peer))
             auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
                        insecure=args.insecure, auth=auth,
