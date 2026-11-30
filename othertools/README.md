@@ -289,17 +289,23 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 
 | 协议 | 多线程 | 续传 | 备注 |
 |---|---|---|---|
-| http / https | 是（服务器支持 Range 且 ≥1MB） | 单线程时自动从已有文件续传 |  忽略证书 |
+| http / https | 是（服务器支持 Range 且 ≥1MB） | 单线程时自动从已有文件续传 | `-k` 忽略证书 |
 | ftp | 否 | 是（服务器支持 REST） | 大块 256KB 传输 |
 | file | 否 | — | 本地复制，带进度 |
 
-认证：，或直接写在 URL 里 （凭据会被剥出，不进请求路径）。
+认证用 `-u 用户:密码`，或直接写在 URL 里 `https://user:pass@host/...`，凭据会被剥出，不会带进请求路径。
 
+```bash
+./okwebview -d https://example.com/big.iso -o big.iso -t 4
+./okwebview -d file:///tmp/a.tar.gz -o a.tar.gz
+./okwebview -d ftp://ftp.gnu.org/gnu/hello/hello-2.10.tar.gz
+./okwebview -d https://example.com/priv.zip -u user:pass
+./okwebview -d https://example.com/big.iso -t 1          # 单线程，可断点续传
+./okwebview -d https://example.com/big.iso --no-resume   # 强制从头下
+./okwebview -d https://example.com/big.iso --retries 5   # 失败重试次数
+```
 
-
-交互里 ，也可以 （下载链接列表里的那条）。多线程分段时若目标文件已存在会直接重下，续传请用单线程 。
-
-------------------------------------------------
+交互里 `d URL [文件名] [线程数]`，也可以 `d 编号` 下链接列表里的那一条。多线程分段时目标文件已存在会直接重下（分段位置未知），要续传就用单线程。
 
 交互命令（单字母即可，长名同样可用）：
 
