@@ -978,6 +978,7 @@ for(var i=0;i<els.length;i++){
   x.setAttribute('data-okf', idx);
   r.push({idx:idx, tag:x.tagName.toLowerCase(), type:(x.type||'').toLowerCase(),
     name:x.name||'', id:x.id||'', ph:x.placeholder||'',
+    title:x.title||'', aria:x.getAttribute('aria-label')||'',
     val:(x.value||'').slice(0,40)});
 }
 return r;})()'''
@@ -1004,7 +1005,8 @@ def do_form_mode(backend):
     print('发现 %d 个可填项' % len(fields))
     for f in fields:
         kind = f.get('type') or f.get('tag')
-        label = f.get('id') or f.get('name') or f.get('ph') or ''
+        label = (f.get('id') or f.get('name') or f.get('ph')
+                 or f.get('title') or f.get('aria') or '')
         tag = '%s %s' % (kind, label)
         if kind in ('submit', 'button', 'reset', 'image'):
             submits.append(f)
