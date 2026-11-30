@@ -1,18 +1,36 @@
 #!/usr/bin/env python3
-# okwebview: SSH 下使用的轻量交互式网页登录工具。
-# 默认仅依赖 Python 标准库；--gtk 模式通过 PyGObject/WebKitGTK 执行 JavaScript。
+# okwebview: SSH 下使用的轻量交互式网页工具。
+#
+# 四种后端，可自动选择：
+#   qt    QtWebKit（C++ 宿主，源码内嵌本文件，按需编译，无头运行）
+#   pyqt  PyQt5 + QtWebKit（纯 Python，无头运行）
+#   gtk   WebKitGTK（需真实 X 显示：DISPLAY + XAUTHORITY）
+#   http  纯标准库（无 JS、无渲染，只能看 HTML 表单）
+#
+# 默认 --backend auto：qt -> pyqt -> gtk -> http 依次探测，用第一个可用的。
 
 import argparse
 import base64
+import glob
+import hashlib
 import html
 import http.cookiejar
 import os
+import shutil
 import ssl
+import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
+BACKEND_ORDER = ('qt', 'pyqt', 'gtk', 'http')
+
+
+# =========================================================
+# HTTP 后端（纯标准库，原有能力）
+# =========================================================
 
 class Field:
     def __init__(self, tag, attrs):
@@ -33,11 +51,6 @@ class Field:
         if self.tag == 'button':
             return 'submit'
         return 'text'
-
-    def describe(self):
-        label = self.attrs.get('id') or self.attrs.get('placeholder') or self.text
-        return '%s[%s] value=%s label=%s' % (
-            self.name or '(无name)', self.type, self.value, label or '')
 
 
 class Form:
@@ -81,8 +94,7 @@ class PageParser(HTMLParser):
             self._form.fields.append(self._field)
         elif self._form is not None and tag == 'button':
             self._field = Field(tag, attrs.items())
-            if not self._field.type or self._field.type == 'submit':
-                self._field.attrs['type'] = 'submit'
+            self._field.attrs.setdefault('type', 'submit')
             self._form.fields.append(self._field)
         elif tag == 'a':
             self._link = {'href': attrs.get('href', ''), 'text': ''}
@@ -91,7 +103,7 @@ class PageParser(HTMLParser):
     def handle_endtag(self, tag):
         if tag == 'title':
             self._in_title = False
-        elif tag in ('form',):
+        elif tag == 'form':
             self._form = None
         elif tag in ('input', 'textarea', 'select', 'button'):
             self._field = None
@@ -105,16 +117,21 @@ class PageParser(HTMLParser):
             self._field.text += data
         if self._link is not None:
             self._link['text'] += data
-        stripped = data.strip()
-        if stripped:
-            self._text_parts.append(stripped)
+        if data.strip():
+            self._text_parts.append(data.strip())
 
     @property
     def text(self):
         return '\n'.join(self._text_parts)
 
 
-class OkWebView:
+class HttpBackend:
+    """纯标准库后端：GET/POST + HTML 表单解析，无 JS。"""
+
+    name = 'http'
+    supports_js = False
+    supports_shot = False
+
     def __init__(self, cookie_file=None, insecure=False):
         self.cookie_file = cookie_file or os.path.expanduser('~/.okwebview.cookies')
         self.cookies = http.cookiejar.LWPCookieJar(self.cookie_file)
@@ -125,12 +142,12 @@ class OkWebView:
                 pass
         self.insecure = insecure
         self.headers = {
-            'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) okwebview/1.0 '
-                           '(SSH text browser)'),
+            'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) okwebview/1.1 '
+                           '(SSH browser)'),
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         }
         self.basic_auth = None
-        self.url = ''
+        self._url = ''
         self.status = None
         self.response_headers = {}
         self.parser = None
@@ -140,26 +157,24 @@ class OkWebView:
     def _build_opener(self):
         handlers = [urllib.request.HTTPCookieProcessor(self.cookies)]
         if self.insecure:
-            ctx = ssl._create_unverified_context()
-            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+            handlers.append(urllib.request.HTTPSHandler(
+                context=ssl._create_unverified_context()))
         self.opener = urllib.request.build_opener(*handlers)
 
-    def _request(self, url, data=None, headers=None, method=None):
-        req_headers = dict(self.headers)
-        if headers:
-            req_headers.update(headers)
+    def _request(self, url, data=None, method=None):
+        headers = dict(self.headers)
         if self.basic_auth:
             token = base64.b64encode(
                 ('%s:%s' % self.basic_auth).encode()).decode()
-            req_headers['Authorization'] = 'Basic ' + token
-        req = urllib.request.Request(url, data=data, headers=req_headers,
+            headers['Authorization'] = 'Basic ' + token
+        req = urllib.request.Request(url, data=data, headers=headers,
                                      method=method)
         try:
             resp = self.opener.open(req, timeout=20)
         except urllib.error.HTTPError as e:
             resp = e
         body = resp.read()
-        self.url = resp.geturl()
+        self._url = resp.geturl()
         self.status = resp.status
         self.response_headers = dict(resp.headers.items())
         charset = resp.headers.get_content_charset() or 'utf-8'
@@ -173,51 +188,67 @@ class OkWebView:
         except Exception as e:
             print('HTML 解析警告: %s' % e)
         self.cookies.save(ignore_discard=True, ignore_expires=True)
-        self.print_summary()
-
-    def print_summary(self):
-        print('状态: %s  地址: %s' % (self.status, self.url))
+        print('状态: %s  地址: %s' % (self.status, self._url))
         print('标题: %s' % (html.unescape(self.parser.title.strip()) or '(无)'))
         print('表单: %d 个，链接: %d 个' % (len(self.parser.forms),
-              len(self.parser.links)))
-        if self.parser.forms:
-            self.show_forms()
-
-    def absolute(self, maybe_url):
-        if not maybe_url:
-            return self.url
-        return urllib.parse.urljoin(self.url, maybe_url)
+                                          len(self.parser.links)))
 
     def open(self, url):
         if '://' not in url:
             url = 'http://' + url
         self._request(url)
+        return self.title()
 
-    def show_forms(self):
-        for i, form in enumerate(self.parser.forms):
-            print('\n表单 %d: %s %s action=%s' % (
-                i, form.method, form.attrs.get('enctype', ''),
-                self.absolute(form.action)))
-            for j, field in enumerate(form.named_fields()):
-                print('  %d. %s' % (j, field.describe()))
+    def title(self):
+        return html.unescape(self.parser.title.strip()) if self.parser else ''
 
-    def get_form(self, index):
-        try:
-            index = int(index)
-        except Exception:
-            index = 0
-        if not self.parser or not self.parser.forms:
-            raise RuntimeError('当前页面没有表单')
-        if index < 0 or index >= len(self.parser.forms):
-            raise RuntimeError('表单编号超出范围')
-        return self.parser.forms[index]
+    def url(self):
+        return self._url
+
+    def text(self):
+        return self.parser.text if self.parser else ''
+
+    def html(self):
+        return ''
+
+    def js(self, script):
+        raise RuntimeError('http 后端不执行 JavaScript，请用 qt / pyqt / gtk')
+
+    def shot(self, path):
+        raise RuntimeError('http 后端不支持截图')
+
+    def absolute(self, maybe_url):
+        if not maybe_url:
+            return self._url
+        return urllib.parse.urljoin(self._url, maybe_url)
+
+    def forms(self):
+        out = []
+        for i, f in enumerate(self.parser.forms if self.parser else []):
+            out.append({
+                'index': i,
+                'method': f.method,
+                'action': self.absolute(f.action),
+                'fields': [{'name': fl.name, 'type': fl.type, 'value': fl.value}
+                           for fl in f.named_fields()],
+            })
+        return out
+
+    def links(self):
+        return [{'text': ' '.join(l['text'].split()),
+                 'href': self.absolute(l['href'])}
+                for l in (self.parser.links if self.parser else [])]
 
     def set_value(self, name, value):
         self.values[name] = value
         print('已设置 %s = %s' % (name, value))
 
     def submit(self, form_index=0, button_name=None):
-        form = self.get_form(form_index)
+        index = int(form_index)
+        forms = self.parser.forms if self.parser else []
+        if not forms:
+            raise RuntimeError('当前页面没有表单')
+        form = forms[index]
         data = {}
         for field in form.named_fields():
             ftype = field.type
@@ -228,38 +259,14 @@ class OkWebView:
             data[field.name] = field.value
         data.update(self.values)
         if button_name:
-            button = next((f for f in form.named_fields()
-                          if f.name == button_name), None)
-            if button is not None:
-                data[button.name] = button.value
+            data[button_name] = ''
         target = self.absolute(form.action)
         if form.method == 'POST':
-            encoded = urllib.parse.urlencode(data).encode()
-            self._request(target, data=encoded, method='POST')
+            self._request(target, data=urllib.parse.urlencode(data).encode(),
+                          method='POST')
         else:
             sep = '&' if '?' in target else '?'
             self._request(target + sep + urllib.parse.urlencode(data))
-
-    def login(self, args):
-        if len(args) < 5:
-            print('用法: login <表单编号> <用户字段> <用户名> <密码字段> <密码>')
-            return
-        form_index, user_field, username, pass_field, password = args[:5]
-        self.set_value(user_field, username)
-        self.set_value(pass_field, password)
-        self.submit(form_index)
-
-    def show_links(self, limit=30):
-        for i, link in enumerate(self.parser.links[:limit]):
-            text = ' '.join(link['text'].split())
-            print('%d. %s -> %s' % (i, text[:60], link['href']))
-        if len(self.parser.links) > limit:
-            print('仅显示前 %d 条' % limit)
-
-    def show_cookies(self):
-        for cookie in self.cookies:
-            print('%s=%s  domain=%s path=%s' % (
-                cookie.name, cookie.value, cookie.domain, cookie.path))
 
     def post(self, pairs):
         data = {}
@@ -267,149 +274,825 @@ class OkWebView:
             if '=' not in pair:
                 print('参数格式应为 key=value')
                 return
-            key, value = pair.split('=', 1)
-            data[key] = value
-        self._request(self.url,
-                      data=urllib.parse.urlencode(data).encode(),
-                      method='POST')
+            k, v = pair.split('=', 1)
+            data[k] = v
+        self._request(self._url,
+                      data=urllib.parse.urlencode(data).encode(), method='POST')
 
-    def repl(self):
-        print('okwebview，输入 help 查看命令，quit 退出。')
-        while True:
-            try:
-                line = input('okwebview> ').strip()
-            except (EOFError, KeyboardInterrupt):
-                print()
-                break
-            if not line:
-                continue
-            parts = line.split()
-            cmd, args = parts[0], parts[1:]
-            try:
-                if cmd in ('quit', 'exit', 'q'):
-                    break
-                elif cmd in ('help', 'h', '?'):
-                    self.help()
-                elif cmd in ('open', 'get', 'o'):
-                    self.open(args[0])
-                elif cmd in ('forms', 'form', 'f'):
-                    self.show_forms()
-                elif cmd == 'fill':
-                    if len(args) < 2:
-                        print('用法: fill 字段名 值')
-                    else:
-                        self.set_value(args[0], ' '.join(args[1:]))
-                elif cmd == 'login':
-                    self.login(args)
-                elif cmd == 'submit':
-                    self.submit(args[0] if args else 0)
-                elif cmd == 'post':
-                    self.post(args)
-                elif cmd == 'links':
-                    self.show_links()
-                elif cmd == 'text':
-                    print(self.parser.text[:4000] if self.parser else '')
-                elif cmd == 'cookies':
-                    self.show_cookies()
-                elif cmd == 'headers':
-                    for k, v in self.response_headers.items():
-                        print('%s: %s' % (k, v))
-                elif cmd == 'auth':
-                    if len(args) == 2:
-                        self.basic_auth = tuple(args)
-                        print('已设置 Basic Auth')
-                elif cmd == 'insecure':
-                    self.insecure = not self.insecure
-                    self._build_opener()
-                    print('insecure = %s' % self.insecure)
-                else:
-                    print('未知命令，输入 help')
-            except Exception as e:
-                print('错误: %s' % e)
+    def cookies_list(self):
+        return ['%s=%s domain=%s' % (c.name, c.value, c.domain)
+                for c in self.cookies]
 
-    @staticmethod
-    def help():
-        print('''命令:
-  open URL                  打开网页
-  forms                     查看表单和字段
-  fill 字段 值              填写字段
-  login 表单 用户字段 用户名 密码字段 密码
-                            快速登录并提交
-  submit [表单编号]          提交表单
-  post key=value ...        对当前地址 POST
-  links                     查看链接
-  text                      查看纯文本
-  cookies                   查看 Cookie
-  headers                   查看响应头
-  auth 用户 密码             设置 HTTP Basic Auth
-  insecure                  切换是否跳过证书校验
-  quit                      退出''')
+    def close(self):
+        pass
 
 
-def run_gtk(url, js=None, timeout=15):
-    import gi
-    gi.require_version('Gtk', '3.0')
-    gi.require_version('WebKit2', '4.0')
-    from gi.repository import Gtk, WebKit2, GLib
+# =========================================================
+# QtWebKit C++ 宿主（内嵌源码，按需编译）
+# =========================================================
 
-    result = {'finished': False}
+QT_CPP_SOURCE = r'''
+#include <QApplication>
+#include <QEventLoop>
+#include <QJsonDocument>
+#include <QPixmap>
+#include <QTextStream>
+#include <QTimer>
+#include <QUrl>
+#include <QVariant>
+#include <QWebFrame>
+#include <QWebPage>
+#include <QWebView>
+#include <iostream>
 
-    def print_js(source, finished, user_data=None):
+static QString esc(QString s)
+{
+    s.replace("\\", "\\\\");
+    s.replace("\r", "\\r");
+    s.replace("\n", "\\n");
+    return s;
+}
+
+static void reply(const QString &tag, const QString &payload)
+{
+    QTextStream out(stdout);
+    out << tag << " " << esc(payload) << "\n";
+    out.flush();
+}
+
+int main(int argc, char *argv[])
+{
+    QApplication app(argc, argv);
+
+    QWebView view;
+    view.resize(1280, 800);
+    view.show();
+
+    QTextStream in(stdin);
+
+    while (!in.atEnd()) {
+        QString line = in.readLine();
+        if (line.isEmpty())
+            continue;
+
+        QString cmd = line.section(' ', 0, 0).trimmed();
+        QString arg = line.mid(cmd.length()).trimmed();
+
+        if (cmd == "quit") {
+            reply("OK", "bye");
+            break;
+        }
+
+        if (cmd == "load") {
+            bool done = false, okLoad = false;
+            QEventLoop loop;
+            QObject::connect(&view,
+                             static_cast<void (QWebView::*)(bool)>(&QWebView::loadFinished),
+                             [&](bool ok) { done = true; okLoad = ok; loop.quit(); });
+            view.load(QUrl(arg));
+            QTimer::singleShot(30000, &loop, &QEventLoop::quit);
+            loop.exec();
+            if (!done)
+                reply("ERR", "load timeout");
+            else if (!okLoad)
+                reply("ERR", "load failed");
+            else
+                reply("OK", view.title());
+            continue;
+        }
+
+        if (cmd == "js") {
+            QVariant r = view.page()->mainFrame()->evaluateJavaScript(arg);
+            if (!r.isValid() || r.isNull())
+                reply("OK", "null");
+            else if (r.type() == QVariant::Map || r.type() == QVariant::List)
+                reply("OK", QJsonDocument::fromVariant(r).toJson(QJsonDocument::Compact));
+            else
+                reply("OK", r.toString());
+            continue;
+        }
+
+        if (cmd == "html") {
+            reply("OK", view.page()->mainFrame()->toHtml());
+            continue;
+        }
+
+        if (cmd == "text") {
+            reply("OK", view.page()->mainFrame()
+                               ->evaluateJavaScript("document.body.innerText").toString());
+            continue;
+        }
+
+        if (cmd == "title") {
+            reply("OK", view.title());
+            continue;
+        }
+
+        if (cmd == "url") {
+            reply("OK", view.url().toString());
+            continue;
+        }
+
+        if (cmd == "resize") {
+            QStringList p = arg.split(' ', QString::SkipEmptyParts);
+            if (p.size() < 2) {
+                reply("ERR", "resize need w h");
+            } else {
+                view.resize(p[0].toInt(), p[1].toInt());
+                reply("OK", arg);
+            }
+            continue;
+        }
+
+        if (cmd == "wait") {
+            QEventLoop loop;
+            QTimer::singleShot(arg.toInt() > 0 ? arg.toInt() : 1, &loop, &QEventLoop::quit);
+            loop.exec();
+            reply("OK", arg);
+            continue;
+        }
+
+        if (cmd == "shot") {
+            QPixmap pix = view.grab();
+            if (pix.isNull())
+                reply("ERR", "grab failed");
+            else if (!pix.save(arg, "PNG"))
+                reply("ERR", "save failed");
+            else
+                reply("OK", QString("%1x%2").arg(pix.width()).arg(pix.height()));
+            continue;
+        }
+
+        reply("ERR", "unknown command: " + cmd);
+    }
+
+    return 0;
+}
+'''
+
+QT_PRO = """QT += webkitwidgets
+CONFIG += c++11
+CONFIG -= app_bundle
+TEMPLATE = app
+TARGET = okqtweb
+SOURCES += okqtweb.cpp
+"""
+
+
+def _cache(name):
+    root = os.environ.get("OKWEBVIEW_CACHE") or os.path.join(
+        os.path.expanduser("~"), ".cache", "okwebview")
+    return os.path.join(root, name)
+
+
+def _pick_qmake():
+    candidates = ["qmake-qt5", "/usr/lib/qt5/bin/qmake", "qmake"]
+    for pattern in ("/usr/lib/*/qt5/bin/qmake",):
+        candidates.extend(sorted(glob.glob(pattern)))
+    for c in candidates:
+        path = c if os.path.isabs(c) else shutil.which(c)
+        if not path or not os.path.exists(path):
+            continue
         try:
-            value = source.run_javascript_finish(finished).get_js_value()
-            if value.is_string():
-                print(value.to_string())
-            elif value.is_number():
-                print(value.to_double())
-            else:
-                print(value.to_string())
-        except Exception as e:
-            print('JS 错误: %s' % e)
-        Gtk.main_quit()
+            out = subprocess.run([path, "-v"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=10)
+            if "Qt version 5" in out.stdout.decode("utf-8", "ignore"):
+                return path
+        except Exception:
+            continue
+    return None
 
-    def on_load(webview, event):
-        if event != WebKit2.LoadEvent.FINISHED:
+
+def qt_available():
+    if not (shutil.which("make") and _pick_qmake()):
+        return False
+    if not glob.glob("/usr/include/*/qt5/QtWebKitWidgets/qwebview.h"):
+        return False
+    return True
+
+
+def build_qt_host(verbose=False):
+    h = hashlib.sha256((QT_CPP_SOURCE + QT_PRO).encode()).hexdigest()[:12]
+    d = _cache("qt-" + h)
+    exe = os.path.join(d, "okqtweb")
+    if os.path.exists(exe):
+        return exe
+    qmake = _pick_qmake()
+    if not qmake:
+        raise RuntimeError("找不到可用的 Qt5 qmake（装 qtbase5-dev）")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "okqtweb.cpp"), "w") as f:
+        f.write(QT_CPP_SOURCE.lstrip("\n"))
+    with open(os.path.join(d, "okqtweb.pro"), "w") as f:
+        f.write(QT_PRO)
+    log = None if verbose else subprocess.DEVNULL
+    subprocess.check_call([qmake, "okqtweb.pro"], cwd=d, stdout=log, stderr=log)
+    subprocess.check_call(["make", "-j2"], cwd=d, stdout=log, stderr=log)
+    if not os.path.exists(exe):
+        raise RuntimeError("Qt 宿主编译失败：%s" % d)
+    return exe
+
+
+def _unescape(s):
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n == "n":
+                out.append("\n"); i += 2; continue
+            if n == "r":
+                out.append("\r"); i += 2; continue
+            if n == "\\":
+                out.append("\\"); i += 2; continue
+        out.append(c); i += 1
+    return "".join(out)
+
+
+def _escape(s):
+    return s.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+
+
+class QtBackend:
+    """QtWebKit 常驻进程后端，无头可用。"""
+
+    name = 'qt'
+    supports_js = True
+    supports_shot = True
+
+    def __init__(self, timeout=30):
+        self.timeout = timeout
+        self.proc = None
+        self._title = ''
+        self._url = ''
+
+    def start(self):
+        if self.proc:
+            return self
+        exe = build_qt_host()
+        env = dict(os.environ)
+        env.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if env.get("QT_QPA_PLATFORM") == "offscreen":
+            env.pop("DISPLAY", None)
+        self.proc = subprocess.Popen([exe], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL,
+                                     env=env, text=True, bufsize=1)
+        return self
+
+    def _send(self, line):
+        self.start()
+        self.proc.stdin.write(line + "\n")
+        self.proc.stdin.flush()
+        resp = self.proc.stdout.readline()
+        if not resp:
+            raise RuntimeError("Qt 宿主进程退出")
+        tag, _, payload = resp.rstrip("\n").partition(" ")
+        if tag != "OK":
+            raise RuntimeError(_unescape(payload) or tag)
+        return _unescape(payload)
+
+    def open(self, url):
+        if '://' not in url:
+            url = 'http://' + url
+        self._title = self._send("load %s" % url)
+        self._url = self._send("url")
+        print('地址: %s' % self._url)
+        print('标题: %s' % (self._title or '(无)'))
+        return self._title
+
+    def js(self, script):
+        return self._send("js %s" % _escape(' '.join(script.split('\n'))))
+
+    def text(self):
+        return self._send("text")
+
+    def html(self):
+        return self._send("html")
+
+    def title(self):
+        return self._title
+
+    def url(self):
+        return self._url
+
+    def shot(self, path, delay_ms=500):
+        if delay_ms:
+            self._send("wait %d" % delay_ms)
+        return self._send("shot %s" % path)
+
+    def wait_for(self, script, timeout=10.0, interval=200):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.js(script):
+                return True
+            self._send("wait %d" % interval)
+        raise RuntimeError("等待超时: %s" % script)
+
+    def forms(self):
+        return _js_json(self,
+                        "(function(){var r=[],e=document.querySelectorAll("
+                        "'input,select,textarea,button');for(var i=0;i<e.length;i++){"
+                        "r.push({tag:e[i].tagName.toLowerCase(),type:e[i].type||'',"
+                        "name:e[i].name||'',id:e[i].id||'',placeholder:e[i].placeholder||''});}"
+                        "return r;})()")
+
+    def links(self):
+        return _js_json(self,
+                        "(function(){var o=[];var a=document.querySelectorAll('a[href]');"
+                        "for(var i=0;i<a.length;i++)o.push({text:(a[i].textContent||'')"
+                        ".trim().replace(/\\s+/g,' '),href:a[i].href});return o;})()")
+
+    def close(self):
+        if not self.proc:
             return
-        result['finished'] = True
-        print('URI: %s' % webview.get_uri())
-        print('标题: %s' % webview.get_title())
-        if js:
-            webview.run_javascript(js, None, print_js, None)
-        else:
-            GLib.idle_add(Gtk.main_quit)
+        try:
+            self._send("quit")
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            self.proc.kill()
+        self.proc = None
 
-    win = Gtk.OffscreenWindow()
-    view = WebKit2.WebView()
-    win.add(view)
-    win.show_all()
-    view.connect('load-changed', on_load)
-    view.load_uri(url)
-    GLib.timeout_add_seconds(timeout, Gtk.main_quit)
-    Gtk.main()
-    if not result['finished']:
-        raise RuntimeError('GTK 页面加载超时')
+
+def _js_json(backend, script):
+    import json
+    txt = backend.js(script)
+    try:
+        return json.loads(txt)
+    except Exception:
+        return []
+
+
+# =========================================================
+# PyQt5 后端（纯 Python 进程内）
+# =========================================================
+
+def pyqt_available():
+    try:
+        from PyQt5.QtWebKitWidgets import QWebView  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class PyQtBackend:
+    name = 'pyqt'
+    supports_js = True
+    supports_shot = True
+
+    def __init__(self, timeout=30):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            os.environ.pop("DISPLAY", None)
+        from PyQt5.QtWidgets import QApplication
+        from PyQt5.QtWebKitWidgets import QWebView
+        self.app = QApplication.instance() or QApplication(['okwebview'])
+        self.view = QWebView()
+        self.view.resize(1280, 800)
+        self.view.show()
+        self.timeout = timeout
+        self._title = ''
+
+    def start(self):
+        return self
+
+    def open(self, url):
+        from PyQt5.QtCore import QUrl, QEventLoop, QTimer
+        if '://' not in url:
+            url = 'http://' + url
+        loop = QEventLoop()
+        state = {'done': False, 'ok': False}
+
+        def on_load(ok):
+            state['done'] = True
+            state['ok'] = bool(ok)
+            loop.quit()
+
+        self.view.loadFinished.connect(on_load)
+        self.view.load(QUrl(url))
+        t = QTimer()
+        t.setSingleShot(True)
+        t.timeout.connect(loop.quit)
+        t.start(int(self.timeout * 1000))
+        loop.exec_()
+        try:
+            self.view.loadFinished.disconnect(on_load)
+        except TypeError:
+            pass
+        if not state['done']:
+            raise RuntimeError("页面加载超时")
+        if not state['ok']:
+            raise RuntimeError("页面加载失败")
+        self._title = self.view.title()
+        print('地址: %s' % self.view.url().toString())
+        print('标题: %s' % (self._title or '(无)'))
+        return self._title
+
+    def js(self, script):
+        v = self.view.page().mainFrame().evaluateJavaScript(
+            ' '.join(script.split('\n')))
+        if isinstance(v, bool):
+            return 'true' if v else 'false'
+        if v is None:
+            return 'null'
+        if isinstance(v, (dict, list)):
+            import json
+            return json.dumps(v, ensure_ascii=False)
+        return str(v)
+
+    def text(self):
+        return str(self.js('document.body.innerText'))
+
+    def html(self):
+        return self.view.page().mainFrame().toHtml()
+
+    def title(self):
+        return self._title
+
+    def url(self):
+        return self.view.url().toString()
+
+    def shot(self, path, delay_ms=500):
+        from PyQt5.QtCore import QEventLoop, QTimer
+        if delay_ms:
+            loop = QEventLoop()
+            QTimer.singleShot(int(delay_ms), loop.quit)
+            loop.exec_()
+        pix = self.view.grab()
+        if pix is None or pix.isNull():
+            raise RuntimeError("截图失败")
+        if not pix.save(path, "PNG"):
+            raise RuntimeError("保存失败: %s" % path)
+        return '%dx%d' % (pix.width(), pix.height())
+
+    def wait_for(self, script, timeout=10.0, interval=200):
+        import time
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.js(script) not in ('', 'null', 'false'):
+                return True
+            from PyQt5.QtCore import QEventLoop, QTimer
+            loop = QEventLoop()
+            QTimer.singleShot(interval, loop.quit)
+            loop.exec_()
+        raise RuntimeError("等待超时: %s" % script)
+
+    def forms(self):
+        return _js_json(self,
+                        "(function(){var r=[],e=document.querySelectorAll("
+                        "'input,select,textarea,button');for(var i=0;i<e.length;i++){"
+                        "r.push({tag:e[i].tagName.toLowerCase(),type:e[i].type||'',"
+                        "name:e[i].name||'',id:e[i].id||'',placeholder:e[i].placeholder||''});}"
+                        "return r;})()")
+
+    def links(self):
+        return _js_json(self,
+                        "(function(){var o=[];var a=document.querySelectorAll('a[href]');"
+                        "for(var i=0;i<a.length;i++)o.push({text:(a[i].textContent||'')"
+                        ".trim().replace(/\\s+/g,' '),href:a[i].href});return o;})()")
+
+    def close(self):
+        pass
+
+
+# =========================================================
+# GTK 后端（WebKit2GTK，需真实 X）
+# =========================================================
+
+def gtk_available():
+    if not os.environ.get('DISPLAY'):
+        return False
+    try:
+        import gi
+        gi.require_version('Gtk', '3.0')
+        gi.require_version('WebKit2', '4.0')
+        from gi.repository import Gtk, WebKit2  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+class GtkBackend:
+    name = 'gtk'
+    supports_js = True
+    supports_shot = False
+
+    def __init__(self, timeout=20):
+        import gi
+        gi.require_version('Gtk', '3.0')
+        gi.require_version('WebKit2', '4.0')
+        from gi.repository import Gtk, WebKit2
+        self.Gtk = Gtk
+        self.WebKit2 = WebKit2
+        self.timeout = timeout
+        self.win = Gtk.OffscreenWindow()
+        self.view = WebKit2.WebView()
+        self.win.add(self.view)
+        self.win.show_all()
+        self._title = ''
+        self._url = ''
+
+    def start(self):
+        return self
+
+    def _run(self, on_done):
+        from gi.repository import GLib
+        GLib.timeout_add_seconds(self.timeout, self.Gtk.main_quit)
+        self.Gtk.main()
+        return on_done
+
+    def open(self, url):
+        from gi.repository import GLib
+        if '://' not in url:
+            url = 'http://' + url
+        state = {'done': False}
+
+        def on_load(webview, event):
+            if event != self.WebKit2.LoadEvent.FINISHED or state['done']:
+                return
+            state['done'] = True
+            self._title = webview.get_title() or ''
+            self._url = webview.get_uri() or url
+            GLib.idle_add(self.Gtk.main_quit)
+
+        self.view.connect('load-changed', on_load)
+        self.view.load_uri(url)
+        GLib.timeout_add_seconds(self.timeout, self.Gtk.main_quit)
+        self.Gtk.main()
+        if not state['done']:
+            raise RuntimeError('GTK 页面加载超时')
+        print('地址: %s' % self._url)
+        print('标题: %s' % (self._title or '(无)'))
+        return self._title
+
+    def js(self, script):
+        from gi.repository import GLib
+        box = {'value': None, 'done': False}
+
+        def done(source, finished, user_data=None):
+            try:
+                v = source.run_javascript_finish(finished).get_js_value()
+                if v.is_string():
+                    box['value'] = v.to_string()
+                elif v.is_number():
+                    box['value'] = str(v.to_double())
+                elif v.is_boolean():
+                    box['value'] = 'true' if v.to_boolean() else 'false'
+                elif v.is_null():
+                    box['value'] = 'null'
+                else:
+                    box['value'] = v.to_string()
+            except Exception as e:
+                box['value'] = 'ERR %s' % e
+            box['done'] = True
+            GLib.idle_add(self.Gtk.main_quit)
+
+        self.view.run_javascript(' '.join(script.split('\n')), None, done, None)
+        GLib.timeout_add_seconds(10, self.Gtk.main_quit)
+        self.Gtk.main()
+        return box['value']
+
+    def text(self):
+        txt = self.js('document.body.innerText')
+        return '' if txt is None else str(txt)
+
+    def html(self):
+        return self.js('document.documentElement.outerHTML') or ''
+
+    def title(self):
+        return self._title
+
+    def url(self):
+        return self._url
+
+    def shot(self, path, delay_ms=500):
+        raise RuntimeError('GTK 后端暂不支持截图，请用 qt / pyqt')
+
+    def forms(self):
+        return _js_json(self,
+                        "(function(){var r=[],e=document.querySelectorAll("
+                        "'input,select,textarea,button');for(var i=0;i<e.length;i++){"
+                        "r.push({tag:e[i].tagName.toLowerCase(),type:e[i].type||'',"
+                        "name:e[i].name||'',id:e[i].id||'',placeholder:e[i].placeholder||''});}"
+                        "return r;})()")
+
+    def links(self):
+        return _js_json(self,
+                        "(function(){var o=[];var a=document.querySelectorAll('a[href]');"
+                        "for(var i=0;i<a.length;i++)o.push({text:(a[i].textContent||'')"
+                        ".trim().replace(/\\s+/g,' '),href:a[i].href});return o;})()")
+
+    def close(self):
+        pass
+
+
+# =========================================================
+# 后端选择
+# =========================================================
+
+def backend_status():
+    return {
+        'qt': qt_available(),
+        'pyqt': pyqt_available(),
+        'gtk': gtk_available(),
+        'http': True,
+    }
+
+
+def create_backend(name='auto', cookie_file=None, insecure=False, verbose=False):
+    """按名创建后端；auto 依次探测 qt -> pyqt -> gtk -> http。"""
+    status = backend_status()
+
+    if name == 'auto':
+        for cand in BACKEND_ORDER:
+            if not status.get(cand):
+                continue
+            try:
+                if cand == 'http':
+                    return HttpBackend(cookie_file, insecure)
+                if cand == 'qt':
+                    b = QtBackend()
+                    b.start()
+                    return b
+                if cand == 'pyqt':
+                    return PyQtBackend()
+                if cand == 'gtk':
+                    return GtkBackend()
+            except Exception as e:
+                if verbose:
+                    print('后端 %s 不可用: %s' % (cand, e), file=sys.stderr)
+                continue
+        return HttpBackend(cookie_file, insecure)
+
+    if name in status and not status[name]:
+        raise RuntimeError('后端 %s 当前不可用（依赖缺失或缺少 DISPLAY）' % name)
+    if name == 'http':
+        return HttpBackend(cookie_file, insecure)
+    if name == 'qt':
+        return QtBackend()
+    if name == 'pyqt':
+        return PyQtBackend()
+    if name == 'gtk':
+        return GtkBackend()
+    raise RuntimeError('未知后端: %s' % name)
+
+
+# =========================================================
+# 统一命令层
+# =========================================================
+
+def do_forms(backend):
+    for f in backend.forms() or []:
+        if 'fields' in f:
+            print('表单 %s: %s %s' % (f.get('index'), f.get('method'),
+                                     f.get('action')))
+            for fl in f['fields']:
+                print('  %s [%s] value=%s' % (fl['name'], fl['type'], fl['value']))
+        else:
+            print('%-8s %-10s id=%-16s placeholder=%s' % (
+                f.get('tag'), f.get('type'), f.get('id') or '-',
+                f.get('placeholder') or '-'))
+
+
+def do_links(backend, limit=30):
+    for i, l in enumerate((backend.links() or [])[:limit]):
+        print('%d. %s -> %s' % (i, (l.get('text') or '')[:60], l.get('href')))
+    if len(backend.links() or []) > limit:
+        print('仅显示前 %d 条' % limit)
+
+
+def do_fill(backend, selector, value):
+    import json
+    script = ("(function(){var e=document.querySelector(%s);if(!e)return 'not found';"
+              "e.focus();e.value=%s;"
+              "e.dispatchEvent(new Event('input',{bubbles:true}));"
+              "e.dispatchEvent(new Event('change',{bubbles:true}));return 'ok';})()"
+              % (json.dumps(selector), json.dumps(value)))
+    print(backend.js(script))
+
+
+def do_click(backend, selector):
+    import json
+    script = ("(function(){var e=document.querySelector(%s);if(!e)return 'not found';"
+              "e.click();return 'ok';})()" % json.dumps(selector))
+    print(backend.js(script))
+
+
+def repl(backend):
+    print('okwebview（后端 %s），help 查看命令，quit 退出。' % backend.name)
+    while True:
+        try:
+            line = input('okwebview> ').strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        parts = line.split()
+        cmd, args = parts[0], parts[1:]
+        try:
+            if cmd in ('quit', 'exit', 'q'):
+                break
+            elif cmd in ('help', 'h', '?'):
+                print_help()
+            elif cmd in ('open', 'o'):
+                backend.open(args[0])
+            elif cmd == 'js':
+                print(backend.js(' '.join(args)))
+            elif cmd == 'text':
+                print(backend.text()[:4000])
+            elif cmd == 'html':
+                print(backend.html()[:4000])
+            elif cmd == 'title':
+                print(backend.title())
+            elif cmd == 'url':
+                print(backend.url())
+            elif cmd == 'forms':
+                do_forms(backend)
+            elif cmd == 'links':
+                do_links(backend)
+            elif cmd == 'fill':
+                do_fill(backend, args[0], ' '.join(args[1:]))
+            elif cmd == 'click':
+                do_click(backend, args[0])
+            elif cmd == 'shot':
+                print(backend.shot(args[0] if args else 'okwebview.png'))
+            elif cmd == 'post':
+                backend.post(args)
+            elif cmd == 'cookies':
+                for c in getattr(backend, 'cookies_list', lambda: [])():
+                    print(c)
+            elif cmd == 'backend':
+                print(backend.name)
+            else:
+                print('未知命令，输入 help')
+        except Exception as e:
+            print('错误: %s' % e)
+
+
+def print_help():
+    print('''命令:
+  open URL              打开网页
+  js 表达式             执行 JavaScript（qt/pyqt/gtk）
+  text                  纯文本
+  html                  当前 DOM 的 HTML
+  title / url           标题 / 地址
+  forms                 表单或输入元素
+  links                 链接
+  fill 选择器 值        填值并派发 input/change
+  click 选择器          点击元素
+  shot 文件名           截图 PNG（qt/pyqt）
+  post key=value ...    对当前地址 POST（http）
+  cookies               Cookie（http）
+  backend               当前后端
+  quit                  退出''')
 
 
 def main():
-    parser = argparse.ArgumentParser(description='SSH 下的轻量交互式网页登录工具')
-    parser.add_argument('url', nargs='?')
-    parser.add_argument('-c', '--cookies', help='Cookie 文件路径')
-    parser.add_argument('-k', '--insecure', action='store_true',
-                        help='跳过 HTTPS 证书校验')
-    parser.add_argument('-g', '--gtk', action='store_true',
-                        help='使用 WebKitGTK 加载页面，可执行 JavaScript')
-    parser.add_argument('--js', help='GTK 模式页面加载后执行的 JavaScript')
-    args = parser.parse_args()
-    if args.gtk:
-        if not args.url:
-            parser.error('--gtk 模式需要提供 URL')
-        run_gtk(args.url, args.js)
-        return
-    view = OkWebView(args.cookies, args.insecure)
+    ap = argparse.ArgumentParser(description='SSH 下的轻量网页工具（Qt/PyQt/GTK/HTTP 自动选择）')
+    ap.add_argument('url', nargs='?')
+    ap.add_argument('-c', '--cookies', help='Cookie 文件路径')
+    ap.add_argument('-k', '--insecure', action='store_true', help='跳过 HTTPS 证书校验')
+    ap.add_argument('-b', '--backend', default='auto',
+                    choices=['auto', 'qt', 'pyqt', 'gtk', 'http'])
+    ap.add_argument('-g', '--gtk', action='store_true', help='等价 --backend gtk')
+    ap.add_argument('--js', help='加载后执行的 JavaScript，打印结果后退出')
+    ap.add_argument('--shot', help='加载后截图到指定路径')
+    ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
+    ap.add_argument('-v', '--verbose', action='store_true')
+    args = ap.parse_args()
+
+    if args.list_backends:
+        st = backend_status()
+        for name in BACKEND_ORDER:
+            print('%-5s %s' % (name, '可用' if st[name] else '不可用'))
+        return 0
+
+    backend_name = 'gtk' if args.gtk else args.backend
+    try:
+        backend = create_backend(backend_name, args.cookies, args.insecure,
+                                 verbose=args.verbose)
+    except Exception as e:
+        print('后端初始化失败: %s' % e, file=sys.stderr)
+        return 1
+
+    print('后端: %s' % backend.name)
+
     if args.url:
-        view.open(args.url)
-    view.repl()
+        backend.open(args.url)
+        if args.js:
+            print(backend.js(args.js))
+            return 0
+        if args.shot:
+            print(backend.shot(args.shot))
+            return 0
+    repl(backend)
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

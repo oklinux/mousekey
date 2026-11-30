@@ -17,6 +17,7 @@
 | okvncs | bash | VNC/xrdp 远程桌面部署，配合 frp 暴露端口 |
 | okautorun | bash | 通用开机自启：执行 `/etc/okautorun` 中的命令 |
 | okgit | bash | 一键提交并推送，带凭据缓存 |
+| okwebview | python3 | SSH 下查看网页/登录：qt、pyqt、gtk、http 四后端自动选择 |
 | okqn | bash | 基于 qshell 的七牛云存储同步与静态索引生成 |
 | qq-auto | bash | Wine 环境下 QQ 自动登录 |
 
@@ -257,6 +258,45 @@ ss=23         # 启动等待秒数
 脚本自动查找 Wine 目录或 CrossOver 菜单中的 QQ，双击后用 pynput 输入密码并回车。
 
 ---
+
+### okwebview
+
+SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个后端共用一套命令，`open / js / text / forms / fill / click / shot` 都能用在同一套操作习惯上。
+
+| 后端 | 依赖 | 特点 |
+| --- | --- | --- |
+| qt | qtbase5-dev、libqt5webkit5-dev | C++ 宿主源码内嵌在脚本里，首次运行自动 qmake+make 编译，无头可跑 |
+| pyqt | python3-pyqt5、python3-pyqt5.qtwebkit | 纯 Python 进程内调用 QtWebKit，无头可跑 |
+| gtk | python3-gi、gir1.2-webkit2-4.0 | WebKitGTK，必须有真实 X（`DISPLAY=:0 XAUTHORITY=~/.Xauthority`） |
+| http | 无 | 纯标准库，只解析 HTML 表单，不执行 JS、不渲染 |
+
+默认 `--backend auto`，按 qt → pyqt → gtk → http 顺序探测，用第一个可用的；探测失败会自动降级，不会中断。
+
+```bash
+./okwebview --list-backends                      # 看各后端可用性
+./okwebview https://example.com                  # auto，进交互模式
+./okwebview https://example.com --js "document.title"
+./okwebview https://example.com --shot page.png   # qt / pyqt 支持截图
+./okwebview -b gtk http://192.168.31.1           # 强制 GTK（路由器这类 JS 登录页）
+./okwebview -g http://192.168.31.1               # 等价写法
+```
+
+交互命令：
+
+```text
+open URL          打开网页
+js 表达式         执行 JavaScript（qt/pyqt/gtk）
+text / html       纯文本 / 当前 DOM
+forms             表单或输入元素清单
+fill 选择器 值    填值并派发 input、change
+click 选择器      点击
+shot 文件名       截图（qt/pyqt）
+post key=value    对当前地址 POST（http）
+cookies           Cookie（http）
+backend           当前后端
+```
+
+查看内嵌的 C++ 源码可直接搜脚本里的 `QT_CPP_SOURCE`。
 
 ## 通用约定
 
