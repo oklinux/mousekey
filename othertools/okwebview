@@ -1003,8 +1003,16 @@ def do_click(backend, selector):
     print(backend.js(script))
 
 
-def repl(backend):
-    print('okwebview（后端 %s），help 查看命令，quit 退出。' % backend.name)
+ALIASES = {
+    'o': 'open', 'j': 'js', 't': 'text', 'm': 'html', 'i': 'title',
+    'u': 'url', 'f': 'forms', 'l': 'links', 'v': 'fill', 'c': 'click',
+    's': 'shot', 'p': 'post', 'k': 'cookies', 'w': 'wait',
+    'b': 'backend', 'q': 'quit', 'x': 'quit', 'h': 'help', '?': 'help',
+}
+
+
+def repl(backend, cookie_file=None, insecure=False):
+    print('okwebview（后端 %s），? 看命令，q 退出。' % backend.name)
     while True:
         try:
             line = input('okwebview> ').strip()
@@ -1015,6 +1023,7 @@ def repl(backend):
             continue
         parts = line.split()
         cmd, args = parts[0], parts[1:]
+        cmd = ALIASES.get(cmd, cmd)
         try:
             if cmd in ('quit', 'exit', 'q'):
                 break
@@ -1023,7 +1032,10 @@ def repl(backend):
             elif cmd in ('open', 'o'):
                 backend.open(args[0])
             elif cmd == 'js':
-                print(backend.js(' '.join(args)))
+                if not args:
+                    print('用法: js 表达式')
+                else:
+                    print(backend.js(' '.join(args)))
             elif cmd == 'text':
                 print(backend.text()[:4000])
             elif cmd == 'html':
@@ -1044,11 +1056,47 @@ def repl(backend):
                 print(backend.shot(args[0] if args else 'okwebview.png'))
             elif cmd == 'post':
                 backend.post(args)
+            elif cmd == 'wait':
+                print(backend.wait(int(args[0]) if args else 500))
             elif cmd == 'cookies':
                 for c in getattr(backend, 'cookies_list', lambda: [])():
                     print(c)
-            elif cmd == 'backend':
-                print(backend.name)
+            elif cmd in ('backend', 'switch'):
+                if args:
+                    target = args[0]
+                    old_url = backend.url()
+                    try:
+                        newb = create_backend(target, cookie_file, insecure,
+                                              verbose=False)
+                    except Exception as e:
+                        print('切换失败: %s' % e)
+                    else:
+                        backend.close()
+                        backend = newb
+                        print('已切换到 %s' % backend.name)
+                        if old_url:
+                            try:
+                                backend.open(old_url)
+                            except Exception as e:
+                                print('重新加载失败: %s' % e)
+                else:
+                    print(backend.name)
+            elif cmd in BACKEND_ORDER:
+                old_url = backend.url()
+                try:
+                    newb = create_backend(cmd, cookie_file, insecure,
+                                          verbose=False)
+                except Exception as e:
+                    print('切换失败: %s' % e)
+                else:
+                    backend.close()
+                    backend = newb
+                    print('已切换到 %s' % backend.name)
+                    if old_url:
+                        try:
+                            backend.open(old_url)
+                        except Exception as e:
+                            print('重新加载失败: %s' % e)
             else:
                 print('未知命令，输入 help')
         except Exception as e:
@@ -1056,21 +1104,23 @@ def repl(backend):
 
 
 def print_help():
-    print('''命令:
-  open URL              打开网页
-  js 表达式             执行 JavaScript（qt/pyqt/gtk）
-  text                  纯文本
-  html                  当前 DOM 的 HTML
-  title / url           标题 / 地址
-  forms                 表单或输入元素
-  links                 链接
-  fill 选择器 值        填值并派发 input/change
-  click 选择器          点击元素
-  shot 文件名           截图 PNG（qt/pyqt）
-  post key=value ...    对当前地址 POST（http）
-  cookies               Cookie（http）
-  backend               当前后端
-  quit                  退出''')
+    print('''命令（左边单字母即可）:
+ o URL   打开网页
+ j 表达式 执行 JS
+ t       纯文本
+ m       HTML
+ i       标题
+ u       地址
+ f       表单
+ l       链接
+ v 选择器 值  填值
+ c 选择器     点击
+ s 文件  截图
+ p k=v   POST
+ k       Cookie
+ w 毫秒  等待
+ b [qt|pyqt|gtk|http]  切换后端
+ q       退出''')
 
 
 def main():
@@ -1115,7 +1165,7 @@ def main():
         if args.shot:
             print(backend.shot(args.shot))
             return 0
-    repl(backend)
+    repl(backend, args.cookies, args.insecure)
     return 0
 
 

@@ -282,20 +282,23 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 ./okwebview -g http://192.168.31.1               # 等价写法
 ```
 
-交互命令：
+交互命令（单字母即可，长名同样可用）：
 
-```text
-open URL          打开网页
-js 表达式         执行 JavaScript（qt/pyqt/gtk）
-text / html       纯文本 / 当前 DOM
-forms             表单或输入元素清单
-fill 选择器 值    填值并派发 input、change
-click 选择器      点击
-shot 文件名       截图（qt/pyqt）
-post key=value    对当前地址 POST（http）
-cookies           Cookie（http）
-backend           当前后端
-```
+| 键 | 作用 |
+| --- | --- |
+| o URL | 打开网页 |
+| j 表达式 | 执行 JavaScript |
+| t / m | 纯文本 / HTML |
+| i / u | 标题 / 地址 |
+| f / l | 表单 / 链接 |
+| v 选择器 值 | 填值 |
+| c 选择器 | 点击 |
+| s 文件 | 截图 |
+| p k=v | POST（http） |
+| k | Cookie（http） |
+| w 毫秒 | 等待 |
+| b [qt\|pyqt\|gtk\|http] | 查看或切换后端 |
+| q | 退出 |
 
 查看内嵌的 C++ 源码可直接搜脚本里的 `QT_CPP_SOURCE`。
 
