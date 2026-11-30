@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+# okwebview: SSH 下使用的轻量交互式网页登录工具，仅依赖 Python 标准库。
+# 适合普通表单、简单后台、路由器页面；不执行 JavaScript，不渲染图片和排版。
+
+import argparse
+import base64
+import html
+import http.cookiejar
+import os
+import ssl
+import sys
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+
+class Field:
+    def __init__(self, tag, attrs):
+        self.tag = tag
+        self.attrs = dict(attrs)
+        self.name = self.attrs.get('name', '')
+        self.value = self.attrs.get('value', '')
+        self.text = ''
+
+    @property
+    def type(self):
+        if self.attrs.get('type'):
+            return self.attrs.get('type').lower()
+        if self.tag == 'textarea':
+            return 'textarea'
+        if self.tag == 'select':
+            return 'select'
+        if self.tag == 'button':
+            return 'submit'
+        return 'text'
+
+    def describe(self):
+        label = self.attrs.get('id') or self.attrs.get('placeholder') or self.text
+        return '%s[%s] value=%s label=%s' % (
+            self.name or '(无name)', self.type, self.value, label or '')
+
+
+class Form:
+    def __init__(self, attrs):
+        self.attrs = dict(attrs)
+        self.fields = []
+
+    @property
+    def action(self):
+        return self.attrs.get('action', '') or ''
+
+    @property
+    def method(self):
+        return (self.attrs.get('method') or 'GET').upper()
+
+    def named_fields(self):
+        return [f for f in self.fields if f.name]
+
+
+class PageParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = ''
+        self.forms = []
+        self.links = []
+        self._in_title = False
+        self._form = None
+        self._field = None
+        self._link = None
+        self._text_parts = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'title':
+            self._in_title = True
+        elif tag == 'form':
+            self._form = Form(attrs.items())
+            self.forms.append(self._form)
+        elif self._form is not None and tag in ('input', 'textarea', 'select'):
+            self._field = Field(tag, attrs.items())
+            self._form.fields.append(self._field)
+        elif self._form is not None and tag == 'button':
+            self._field = Field(tag, attrs.items())
+            if not self._field.type or self._field.type == 'submit':
+                self._field.attrs['type'] = 'submit'
+            self._form.fields.append(self._field)
+        elif tag == 'a':
+            self._link = {'href': attrs.get('href', ''), 'text': ''}
+            self.links.append(self._link)
+
+    def handle_endtag(self, tag):
+        if tag == 'title':
+            self._in_title = False
+        elif tag in ('form',):
+            self._form = None
+        elif tag in ('input', 'textarea', 'select', 'button'):
+            self._field = None
+        elif tag == 'a':
+            self._link = None
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        if self._field is not None:
+            self._field.text += data
+        if self._link is not None:
+            self._link['text'] += data
+        stripped = data.strip()
+        if stripped:
+            self._text_parts.append(stripped)
+
+    @property
+    def text(self):
+        return '\n'.join(self._text_parts)
+
+
+class OkWebView:
+    def __init__(self, cookie_file=None, insecure=False):
+        self.cookie_file = cookie_file or os.path.expanduser('~/.okwebview.cookies')
+        self.cookies = http.cookiejar.LWPCookieJar(self.cookie_file)
+        if os.path.exists(self.cookie_file):
+            try:
+                self.cookies.load(ignore_discard=True, ignore_expires=True)
+            except Exception:
+                pass
+        self.insecure = insecure
+        self.headers = {
+            'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) okwebview/1.0 '
+                           '(SSH text browser)'),
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        }
+        self.basic_auth = None
+        self.url = ''
+        self.status = None
+        self.response_headers = {}
+        self.parser = None
+        self.values = {}
+        self._build_opener()
+
+    def _build_opener(self):
+        handlers = [urllib.request.HTTPCookieProcessor(self.cookies)]
+        if self.insecure:
+            ctx = ssl._create_unverified_context()
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def _request(self, url, data=None, headers=None, method=None):
+        req_headers = dict(self.headers)
+        if headers:
+            req_headers.update(headers)
+        if self.basic_auth:
+            token = base64.b64encode(
+                ('%s:%s' % self.basic_auth).encode()).decode()
+            req_headers['Authorization'] = 'Basic ' + token
+        req = urllib.request.Request(url, data=data, headers=req_headers,
+                                     method=method)
+        try:
+            resp = self.opener.open(req, timeout=20)
+        except urllib.error.HTTPError as e:
+            resp = e
+        body = resp.read()
+        self.url = resp.geturl()
+        self.status = resp.status
+        self.response_headers = dict(resp.headers.items())
+        charset = resp.headers.get_content_charset() or 'utf-8'
+        try:
+            text = body.decode(charset, errors='replace')
+        except LookupError:
+            text = body.decode('utf-8', errors='replace')
+        self.parser = PageParser()
+        try:
+            self.parser.feed(text)
+        except Exception as e:
+            print('HTML 解析警告: %s' % e)
+        self.cookies.save(ignore_discard=True, ignore_expires=True)
+        self.print_summary()
+
+    def print_summary(self):
+        print('状态: %s  地址: %s' % (self.status, self.url))
+        print('标题: %s' % (html.unescape(self.parser.title.strip()) or '(无)'))
+        print('表单: %d 个，链接: %d 个' % (len(self.parser.forms),
+              len(self.parser.links)))
+        if self.parser.forms:
+            self.show_forms()
+
+    def absolute(self, maybe_url):
+        if not maybe_url:
+            return self.url
+        return urllib.parse.urljoin(self.url, maybe_url)
+
+    def open(self, url):
+        if '://' not in url:
+            url = 'http://' + url
+        self._request(url)
+
+    def show_forms(self):
+        for i, form in enumerate(self.parser.forms):
+            print('\n表单 %d: %s %s action=%s' % (
+                i, form.method, form.attrs.get('enctype', ''),
+                self.absolute(form.action)))
+            for j, field in enumerate(form.named_fields()):
+                print('  %d. %s' % (j, field.describe()))
+
+    def get_form(self, index):
+        try:
+            index = int(index)
+        except Exception:
+            index = 0
+        if not self.parser or not self.parser.forms:
+            raise RuntimeError('当前页面没有表单')
+        if index < 0 or index >= len(self.parser.forms):
+            raise RuntimeError('表单编号超出范围')
+        return self.parser.forms[index]
+
+    def set_value(self, name, value):
+        self.values[name] = value
+        print('已设置 %s = %s' % (name, value))
+
+    def submit(self, form_index=0, button_name=None):
+        form = self.get_form(form_index)
+        data = {}
+        for field in form.named_fields():
+            ftype = field.type
+            if ftype in ('submit', 'reset', 'button', 'image'):
+                continue
+            if ftype in ('checkbox', 'radio') and not field.attrs.get('checked'):
+                continue
+            data[field.name] = field.value
+        data.update(self.values)
+        if button_name:
+            button = next((f for f in form.named_fields()
+                          if f.name == button_name), None)
+            if button is not None:
+                data[button.name] = button.value
+        target = self.absolute(form.action)
+        if form.method == 'POST':
+            encoded = urllib.parse.urlencode(data).encode()
+            self._request(target, data=encoded, method='POST')
+        else:
+            sep = '&' if '?' in target else '?'
+            self._request(target + sep + urllib.parse.urlencode(data))
+
+    def login(self, args):
+        if len(args) < 5:
+            print('用法: login <表单编号> <用户字段> <用户名> <密码字段> <密码>')
+            return
+        form_index, user_field, username, pass_field, password = args[:5]
+        self.set_value(user_field, username)
+        self.set_value(pass_field, password)
+        self.submit(form_index)
+
+    def show_links(self, limit=30):
+        for i, link in enumerate(self.parser.links[:limit]):
+            text = ' '.join(link['text'].split())
+            print('%d. %s -> %s' % (i, text[:60], link['href']))
+        if len(self.parser.links) > limit:
+            print('仅显示前 %d 条' % limit)
+
+    def show_cookies(self):
+        for cookie in self.cookies:
+            print('%s=%s  domain=%s path=%s' % (
+                cookie.name, cookie.value, cookie.domain, cookie.path))
+
+    def post(self, pairs):
+        data = {}
+        for pair in pairs:
+            if '=' not in pair:
+                print('参数格式应为 key=value')
+                return
+            key, value = pair.split('=', 1)
+            data[key] = value
+        self._request(self.url,
+                      data=urllib.parse.urlencode(data).encode(),
+                      method='POST')
+
+    def repl(self):
+        print('okwebview，输入 help 查看命令，quit 退出。')
+        while True:
+            try:
+                line = input('okwebview> ').strip()
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line:
+                continue
+            parts = line.split()
+            cmd, args = parts[0], parts[1:]
+            try:
+                if cmd in ('quit', 'exit', 'q'):
+                    break
+                elif cmd in ('help', 'h', '?'):
+                    self.help()
+                elif cmd in ('open', 'get', 'o'):
+                    self.open(args[0])
+                elif cmd in ('forms', 'form', 'f'):
+                    self.show_forms()
+                elif cmd == 'fill':
+                    if len(args) < 2:
+                        print('用法: fill 字段名 值')
+                    else:
+                        self.set_value(args[0], ' '.join(args[1:]))
+                elif cmd == 'login':
+                    self.login(args)
+                elif cmd == 'submit':
+                    self.submit(args[0] if args else 0)
+                elif cmd == 'post':
+                    self.post(args)
+                elif cmd == 'links':
+                    self.show_links()
+                elif cmd == 'text':
+                    print(self.parser.text[:4000] if self.parser else '')
+                elif cmd == 'cookies':
+                    self.show_cookies()
+                elif cmd == 'headers':
+                    for k, v in self.response_headers.items():
+                        print('%s: %s' % (k, v))
+                elif cmd == 'auth':
+                    if len(args) == 2:
+                        self.basic_auth = tuple(args)
+                        print('已设置 Basic Auth')
+                elif cmd == 'insecure':
+                    self.insecure = not self.insecure
+                    self._build_opener()
+                    print('insecure = %s' % self.insecure)
+                else:
+                    print('未知命令，输入 help')
+            except Exception as e:
+                print('错误: %s' % e)
+
+    @staticmethod
+    def help():
+        print('''命令:
+  open URL                  打开网页
+  forms                     查看表单和字段
+  fill 字段 值              填写字段
+  login 表单 用户字段 用户名 密码字段 密码
+                            快速登录并提交
+  submit [表单编号]          提交表单
+  post key=value ...        对当前地址 POST
+  links                     查看链接
+  text                      查看纯文本
+  cookies                   查看 Cookie
+  headers                   查看响应头
+  auth 用户 密码             设置 HTTP Basic Auth
+  insecure                  切换是否跳过证书校验
+  quit                      退出''')
+
+
+def main():
+    parser = argparse.ArgumentParser(description='SSH 下的轻量交互式网页登录工具')
+    parser.add_argument('url', nargs='?')
+    parser.add_argument('-c', '--cookies', help='Cookie 文件路径')
+    parser.add_argument('-k', '--insecure', action='store_true',
+                        help='跳过 HTTPS 证书校验')
+    args = parser.parse_args()
+    view = OkWebView(args.cookies, args.insecure)
+    if args.url:
+        view.open(args.url)
+    view.repl()
+
+
+if __name__ == '__main__':
+    main()
