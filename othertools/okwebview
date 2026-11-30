@@ -1660,7 +1660,7 @@ def is_torrent(target):
 
 
 def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
-           peers_extra=None):
+           peers_extra=None, use_dht=True):
     try:
         sys.stdout.reconfigure(line_buffering=True)
     except Exception:
@@ -1683,7 +1683,7 @@ def run_bt(source, out_dir='.', threads=6, insecure=False, limit_pieces=0,
         raise BTError('无法识别的 torrent 来源: %s' % source)
     client = BTClient(data, out_dir=out_dir, threads=threads,
                       insecure=insecure, limit_pieces=limit_pieces or None,
-                      peers_extra=peers_extra)
+                      peers_extra=peers_extra, use_dht=use_dht)
     client.download()
     return 0
 
@@ -1786,12 +1786,293 @@ def _bt_read(sock, timeout):
     return body[0], body[1:]
 
 
+# ------------------------------------------------------------
+# DHT（BEP 5）：纯标准库实现的精简 Kademlia
+# -----------------------------------------------------------
+DHT_BOOTSTRAP = [('router.bittorrent.com', 6881),
+                 ('dht.transmissionbt.com', 6881),
+                 ('router.utorrent.com', 6881)]
+
+
+def _xor_dist(a, b):
+    return int.from_bytes(bytes(x ^ y for x, y in zip(a, b)), 'big')
+
+
+def _pack_nodes(nodes):
+    buf = b''
+    for nid, (ip, port) in nodes[:8]:
+        try:
+            ipb = socket.inet_aton(ip)
+        except OSError:
+            continue
+        buf += nid + ipb + struct.pack('>H', port)
+    return buf
+
+
+def _unpack_nodes(raw):
+    out = []
+    for i in range(0, len(raw) - 25, 26):
+        nid = raw[i:i + 20]
+        ip = socket.inet_ntoa(raw[i + 20:i + 24])
+        port = struct.unpack('>H', raw[i + 24:i + 26])[0]
+        if port:
+            out.append((nid, (ip, port)))
+    return out
+
+
+def _unpack_peers(raw):
+    out = []
+    for i in range(0, len(raw) - 5, 6):
+        ip = socket.inet_ntoa(raw[i:i + 4])
+        port = struct.unpack('>H', raw[i + 4:i + 6])[0]
+        if port:
+            out.append((ip, port))
+    return out
+
+
+class DHTNode(object):
+    """UDP DHT 节点：bootstrap、find_node、get_peers、announce_peer、被动应答。"""
+
+    def __init__(self, port=6881, bt_port=None, verbose=False):
+        self.id = os.urandom(20)
+        self.bt_port = bt_port or port
+        self.verbose = verbose
+        self.nodes = {}          # nid -> [ip, port, last_seen]
+        self.peers = {}          # infohash -> set(addr) 自己收到的 announce
+        self.tokens = {}         # token -> (addr, infohash)
+        self.lock = threading.Lock()
+        self.pending = {}        # tid -> [Event, response]
+        self._tid = 0
+        self._seq = 0
+        self.closed = False
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.sock.bind(('0.0.0.0', port))
+        except OSError:
+            self.sock.bind(('0.0.0.0', 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.3)
+        self._thread = threading.Thread(target=self._loop)
+        self._thread.daemon = True
+        self._thread.start()
+
+    # ---- 底层收发 ----
+    def _next_tid(self):
+        self._seq += 1
+        return struct.pack('>H', self._seq & 0xffff)
+
+    def _send(self, msg, addr):
+        try:
+            self.sock.sendto(bencode(msg), addr)
+        except OSError:
+            pass
+
+    def call(self, addr, q, args, timeout=4):
+        tid = self._next_tid()
+        ev = threading.Event()
+        with self.lock:
+            self.pending[tid] = [ev, None]
+        msg = {b't': tid, b'y': b'q', b'q': q.encode(), b'a': args}
+        self._send(msg, addr)
+        ev.wait(timeout)
+        with self.lock:
+            item = self.pending.pop(tid, None)
+        if item and item[1] is not None:
+            r = item[1]
+            if r.get(b'y') == b'r':
+                return r.get(b'r') or {}
+        return None
+
+    def _token(self, ip):
+        return hashlib.sha1(ip.encode() + b'okwebview-dht').digest()[:8]
+
+    def _loop(self):
+        while not self.closed:
+            try:
+                data, addr = self.sock.recvfrom(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.closed:
+                    return
+                continue
+            try:
+                msg, _ = bdecode(data)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            y = msg.get(b'y')
+            if y == b'r':
+                with self.lock:
+                    item = self.pending.get(msg.get(b't'))
+                if item:
+                    item[1] = msg
+                    item[0].set()
+                self._add_node(addr, msg.get(b'r', {}).get(b'id'))
+            elif y == b'q':
+                try:
+                    self._answer(msg, addr)
+                except Exception:
+                    pass
+
+    def _add_node(self, addr, nid):
+        if not nid or len(nid) != 20 or addr[0] in ('0.0.0.0',):
+            return
+        import time
+        with self.lock:
+            if len(self.nodes) > 600:
+                oldest = min(self.nodes.items(), key=lambda kv: kv[1][2])
+                self.nodes.pop(oldest[0], None)
+            self.nodes[nid] = [addr[0], addr[1], time.time()]
+
+    def _answer(self, msg, addr):
+        import time
+        q = msg.get(b'q')
+        a = msg.get(b'a') or {}
+        tid = msg.get(b't', b'')
+        r = {b'id': self.id}
+        if q == b'ping':
+            pass
+        elif q == b'find_node':
+            r[b'nodes'] = _pack_nodes(self._closest(a.get(b'target') or self.id))
+        elif q == b'get_peers':
+            ih = a.get(b'info_hash') or b''
+            r[b'token'] = self._token(addr[0])
+            with self.lock:
+                vals = self.peers.get(ih)
+            if vals:
+                r[b'values'] = [socket.inet_aton(ip) + struct.pack('>H', p)
+                                for ip, p in list(vals)[:50]]
+            else:
+                r[b'nodes'] = _pack_nodes(self._closest(ih))
+            self.tokens[r[b'token']] = (addr[0], ih)
+        elif q == b'announce_peer':
+            ih = a.get(b'info_hash') or b''
+            port = a.get(b'port') or 0
+            if a.get(b'implied_port'):
+                port = addr[1]
+            with self.lock:
+                if ih and port and len(self.peers.get(ih, ())) < 200:
+                    self.peers.setdefault(ih, set()).add((addr[0], int(port)))
+            r[b'id'] = self.id
+        else:
+            return
+        self._send({b't': tid, b'y': b'r', b'r': r}, addr)
+
+    def _closest(self, target, limit=8):
+        with self.lock:
+            items = list(self.nodes.items())
+        items.sort(key=lambda kv: _xor_dist(kv[0], target))
+        return [(nid, (v[0], v[1])) for nid, v in items[:limit]]
+
+    # ---- 对外 ----
+    def bootstrap(self, timeout=12):
+        import time
+        for host, port in DHT_BOOTSTRAP:
+            try:
+                addr = (socket.gethostbyname(host), port)
+            except OSError:
+                continue
+            r = self.call(addr, 'find_node', {b'id': self.id, b'target': self.id},
+                          timeout=timeout)
+            if r:
+                self._add_node(addr, r.get(b'id'))
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                    self._add_node(a, nid)
+        if self.verbose:
+            print('  DHT 引导完成，节点 %d 个' % len(self.nodes))
+        return len(self.nodes)
+
+    def get_peers(self, infohash, timeout=30, want=60):
+        """迭代查找 infohash 的 peer，返回 (addr 集合, 可 announce 的 token 列表)。"""
+        import time
+        deadline = time.time() + timeout
+        seen = set()
+        found = set()
+        tokens = []
+        with self.lock:
+            pool = [(nid, (v[0], v[1]), v[2]) for nid, v in self.nodes.items()]
+        pool.sort(key=lambda x: _xor_dist(x[0], infohash))
+        attempts = 0
+        while pool and time.time() < deadline and attempts < 60:
+            batch = []
+            for item in pool:
+                if item[1] in seen:
+                    continue
+                seen.add(item[1])
+                batch.append(item)
+                if len(batch) >= 6:
+                    break
+            pool = [x for x in pool if x[1] not in seen]
+            if not batch:
+                break
+            results = [None] * len(batch)
+
+            def one(i, addr):
+                results[i] = self.call(addr, 'get_peers',
+                                       {b'id': self.id, b'info_hash': infohash},
+                                       timeout=min(4, max(1, deadline - time.time())))
+
+            import threading as _th
+            threads = [_th.Thread(target=one, args=(i, a[1])) for i, a in enumerate(batch)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(max(1, deadline - time.time()))
+            for i, item in enumerate(batch):
+                attempts += 1
+                r = results[i]
+                if not r:
+                    continue
+                self._add_node(item[1], r.get(b'id'))
+                vals = r.get(b'values')
+                if isinstance(vals, list):
+                    for v in vals:
+                        if isinstance(v, bytes):
+                            for p in _unpack_peers(v):
+                                found.add(p)
+                elif isinstance(vals, bytes):
+                    for p in _unpack_peers(vals):
+                        found.add(p)
+                if r.get(b'token'):
+                    tokens.append((item[1], r[b'token']))
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                    self._add_node(a, nid)
+                    pool.append((nid, a, time.time()))
+            pool.sort(key=lambda x: _xor_dist(x[0], infohash))
+            if self.verbose and found:
+                print('  DHT 已找到 %d 个 peer' % len(found))
+        return found, tokens
+
+    def announce(self, infohash, tokens, port=None):
+        port = port or self.bt_port
+        ok = 0
+        for addr, token in tokens[:40]:
+            r = self.call(addr, 'announce_peer',
+                          {b'id': self.id, b'info_hash': infohash,
+                           b'port': port, b'token': token, b'implied_port': 1}, timeout=3)
+            if r:
+                ok += 1
+        if self.verbose:
+            print('  DHT announce 成功 %d/%d' % (ok, len(tokens[:40])))
+        return ok
+
+    def close(self):
+        self.closed = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class BTClient(object):
     """单个 torrent 下载。tracker 拿 peer 列表，直连拉 piece，sha1 校验，webseed 兜底。"""
 
     def __init__(self, source, out_dir='.', threads=6, timeout=30,
                  limit_pieces=None, insecure=False, verbose=True, port=None,
-                 peers_extra=None, resume=True):
+                 peers_extra=None, resume=True, use_dht=True):
         self.out_dir = out_dir
         self.threads = max(1, int(threads))
         self.timeout = timeout
@@ -1818,6 +2099,8 @@ class BTClient(object):
         self.errors = []
         self._stop = False
         self._ctx = ssl._create_unverified_context() if insecure else None
+        self.use_dht = use_dht
+        self.dht = None
         data = source
         if isinstance(source, str) and os.path.exists(source):
             with open(source, 'rb') as f:
@@ -2158,6 +2441,24 @@ class BTClient(object):
             return data[off:off + length]
         return data
 
+    # ---------- DHT ----------
+    def _dht_discover(self):
+        try:
+            self.dht = DHTNode(bt_port=self.port, verbose=self.verbose)
+        except Exception as e:
+            if self.verbose:
+                print('  DHT 启动失败: %s' % e)
+            return []
+        if not self.dht.bootstrap():
+            if self.verbose:
+                print('  DHT bootstrap 无响应，跳过')
+            return []
+        peers, tokens = self.dht.get_peers(self.infohash, timeout=min(30, self.timeout))
+        self.dht.announce(self.infohash, tokens)
+        if self.verbose:
+            print('  DHT 找到 peer %d 个' % len(peers))
+        return sorted(peers)
+
     # ---------- 主流程 ----------
     def download(self):
         self.prepare()
@@ -2185,9 +2486,18 @@ class BTClient(object):
             _human(self.total), self.n_pieces, _human(self.piece_len)))
         print('  infohash %s' % self.infohash.hex())
         self.peers = self.announce() if self.announce_urls else []
+        if self.use_dht:
+            self.peers.extend(self._dht_discover())
         for p in self.peers_extra:
             if p not in self.peers:
                 self.peers.append(p)
+        seen = set()
+        uniq = []
+        for p in self.peers:
+            if p not in seen:
+                seen.add(p)
+                uniq.append(p)
+        self.peers = uniq
         if self.peers_extra:
             print('  手动 peer: %s' % ', '.join('%s:%d' % p for p in self.peers_extra))
         self.seeds = self.webseeds()
@@ -2346,6 +2656,8 @@ def main():
     ap.add_argument('--bt-pieces', type=int, default=0,
                     help='BT 只下前 N 个分片（测试用，0 为全部）')
     ap.add_argument('--bt-peer', help='手动指定 peer，ip:port[,ip:port]')
+    ap.add_argument('--no-dht', dest='no_dht', action='store_true',
+                    help='禁用 DHT（默认开启，用 UDP 6881 附近的端口）')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
@@ -2355,7 +2667,7 @@ def main():
             if is_torrent(args.download):
                 return run_bt(args.download, args.output or '.', args.threads,
                               args.insecure, args.bt_pieces,
-                              parse_peers(args.bt_peer))
+                              parse_peers(args.bt_peer), not args.no_dht)
             auth = tuple(args.auth.split(':', 1)) if args.auth else None
             Downloader(args.download, args.output, threads=args.threads,
                        insecure=args.insecure, auth=auth,
