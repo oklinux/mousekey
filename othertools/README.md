@@ -318,7 +318,9 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 
 支持：BEP 3 种子解析、HTTP/HTTPS 与 UDP(BEP 15) tracker、TCP 直连对等、BEP 19 webseed、逐分片 SHA1 校验、多文件按目录落盘、已下载分片自动跳过续传。
 
-已知限制：不支持 magnet（需要 DHT 与 BEP 9 元数据交换）；不做出种；对 Transmission 2.94 的对等协议互通还没调通（自建 seeder 与 webseed 路径验证通过）。
+已知限制：不支持 magnet（需要 DHT 与 BEP 9 元数据交换）；不做出种；不含 DHT/PEX/LPD，只能靠 tracker 与手动 peer 发现节点。
+
+互通情况：已与 Transmission 2.94 实测互通（5MB/20 分片单文件种子，4 线程下载完成后整文件 SHA1 与源一致）。针对其回包省略 length 字段的情况做了自适应解析，并给每条连接分配独立 peer id 避免被对端按重复 ID 断开。
 
 交互命令（单字母即可，长名同样可用）：
 

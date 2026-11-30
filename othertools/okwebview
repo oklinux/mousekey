@@ -1407,6 +1407,7 @@ class Downloader(object):
         self.range_ok = False
         self.done = 0
         self.lock = threading.Lock()
+        self.wlock = threading.Lock()
         self.errors = []
 
     # ---- HTTP ----
@@ -1802,10 +1803,13 @@ class BTClient(object):
             random.choice('0123456789abcdef') for _ in range(12)).encode()
         self.done = 0
         self.lock = threading.Lock()
+        self.wlock = threading.Lock()
         self.queue = collections.deque()
         self.resume = resume
         self.peers_extra = list(peers_extra or [])
         self.dead = set()
+        self._pid_seq = 0
+        self._dead_reset = 0
         self.pfail = {}
         self._rr = 0
         self.peer_hits = 0
@@ -2032,10 +2036,20 @@ class BTClient(object):
 
     # ---------- 取 piece ----------
     def _next_peer(self):
+        import time
         with self.lock:
             alive = [p for p in self.peers if p not in self.dead]
             if not alive:
-                return None
+                now = time.time()
+                if self.peers and now - self._dead_reset > 8:
+                    self._dead_reset = now
+                    self.dead.clear()
+                    self.pfail.clear()
+                    alive = list(self.peers)
+                    if self.verbose:
+                        print('  重置失效 peer 列表，共 %d 个' % len(alive))
+                else:
+                    return None
             self._rr += 1
             return alive[self._rr % len(alive)]
 
@@ -2052,8 +2066,12 @@ class BTClient(object):
         sock = socket.create_connection(peer, max(3, min(timeout, 12)))
         try:
             sock.settimeout(timeout)
+            with self.lock:
+                self._pid_seq += 1
+                seq = self._pid_seq
+            pid = b'-OK0001-' + ('%012d' % (seq % 10**12)).encode()
             sock.sendall(b'\x13BitTorrent protocol' + b'\x00' * 8 +
-                         self.infohash + self.peer_id)
+                         self.infohash + pid)
             hi = _bt_exact(sock, 68)
             if hi[1:20] != b'BitTorrent protocol':
                 raise BTError('握手格式不对')
@@ -2078,63 +2096,46 @@ class BTClient(object):
             raise
 
     def _peer_piece(self, sock, idx, length, timeout, window=8):
-        """在已 unchoke 的连接上拉一个完整分片。"""
-        got = []
-        outstanding = 0
-        want = {}
-
-        def gaps():
-            out, a = [], 0
-            for b, d in sorted(got, key=lambda x: x[0]):
-                if b > a:
-                    out.append((a, b))
-                a = max(a, b + len(d))
-            if a < length:
-                out.append((a, length))
-            return out
-
+        """在已 unchoke 的连接上拉一个完整分片（按 16KB 块流水请求）。"""
+        got = {}                       # begin -> data
+        pending = {}                   # begin -> 请求的块长度
+        remain = list(range(0, length, 16384))
         while True:
-            need = gaps()
-            while need and outstanding < window:
-                st, en = need[0]
-                size = min(16384, en - st)
+            while remain and len(pending) < window:
+                st = remain.pop(0)
+                size = min(16384, length - st)
                 sock.sendall(_bt_msg(sock, 6, struct.pack('>III', idx, st, size)))
-                want[st] = size
-                outstanding += 1
-                need = ([(st + size, en)] + need[1:]) if st + size < en else need[1:]
-            if not need and outstanding == 0:
+                pending[st] = size
+            if not pending:
                 break
             mid, payload = _bt_read(sock, timeout)
             if mid is None:
                 continue
             if mid == 0:
                 raise BTError('被 choke')
-            if mid == 7:
-                if len(payload) < 8:
-                    continue
-                pidx = struct.unpack('>I', payload[:4])[0]
-                begin = struct.unpack('>I', payload[4:8])[0]
-                rest = payload[8:]
-                size = want.pop(begin, None)
-                data = rest
-                if len(rest) >= 4:
-                    dlen = struct.unpack('>I', rest[:4])[0]
-                    body = rest[4:]
-                    if size is not None and len(body) == size:
-                        data = body        # 标准 12 字节头
-                    elif size is not None and len(rest) == size:
-                        data = rest        # 对端省略长度字段
-                    elif dlen == len(body):
-                        data = body
-                    else:
-                        data = body
-                if pidx == idx and data:
-                    got.append((begin, data))
-                outstanding = max(0, outstanding - 1)
+            if mid != 7 or len(payload) < 8:
+                continue
+            begin = struct.unpack('>I', payload[4:8])[0]
+            size = pending.pop(begin, None)
+            rest = payload[8:]
+            if size is None:
+                continue               # 没请求过的块，丢掉
+            if len(rest) == size:
+                data = rest            # 无长度字段（Transmission 2.94）
+            elif len(rest) == size + 4:
+                data = rest[4:]        # 标准 12 字节头
+            elif len(rest) > size:
+                data = rest[-size:]
+            else:
+                continue               # 短块，等重发
+            got[begin] = data
         if not got:
             raise BTError('piece 没有收到任何块')
+        miss = [b for b in range(0, length, 16384) if b not in got]
+        if miss:
+            raise BTError('分片 %d 缺 %d 块' % (idx, len(miss)))
         buf = bytearray(length)
-        for b, d in got:
+        for b, d in got.items():
             buf[b:b + len(d)] = d
         return bytes(buf)
 
@@ -2225,7 +2226,10 @@ class BTClient(object):
             if hashlib.sha1(data).digest() != self.pieces[idx]:
                 self.bad_hash += 1
                 raise BTError('sha1 不符')
-            self._write_piece(idx, data)
+            with self.wlock:
+                self._write_piece(idx, data)
+                if hashlib.sha1(self._read_piece(idx, ln)).digest() != self.pieces[idx]:
+                    raise BTError('写入后回读校验失败')
             with self.lock:
                 self.done += ln
 
@@ -2253,6 +2257,8 @@ class BTClient(object):
                                 sock = self._connect_peer(peer, self.timeout)
                             except Exception as e:
                                 self.errors.append('连接 %s:%d 失败: %s' % (peer[0], peer[1], e))
+                                if os.environ.get('OKWDEBUG'):
+                                    print('\n[dbg] connect %s:%d %r' % (peer[0], peer[1], e))
                                 self._peer_fail(peer)
                                 sock, peer = None, None
                     if sock is not None:
@@ -2266,6 +2272,8 @@ class BTClient(object):
                             continue
                         except Exception as e:
                             self.errors.append('peer %s:%d: %s' % (peer[0], peer[1], e))
+                            if os.environ.get('OKWDEBUG'):
+                                print('\n[dbg] piece %s:%d %r' % (peer[0], peer[1], e))
                             try:
                                 sock.close()
                             except Exception:
@@ -2283,7 +2291,7 @@ class BTClient(object):
                         except Exception as e:
                             self.errors.append('webseed: %s' % e)
                     if not ok:
-                        time.sleep(0.5)
+                        time.sleep(0.5 if sock is not None else 2)
                 if not ok:
                     with self.lock:
                         self.queue.append(idx)
@@ -2311,6 +2319,10 @@ class BTClient(object):
 # =========================================================
 
 def main():
+    if os.environ.get('OKWDEBUG'):
+        import faulthandler
+        import signal
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     ap = argparse.ArgumentParser(description='SSH 下的轻量网页工具（Qt/PyQt/GTK/HTTP 自动选择）')
     ap.add_argument('url', nargs='?')
     ap.add_argument('-c', '--cookies', help='Cookie 文件路径')
