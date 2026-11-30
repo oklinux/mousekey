@@ -1080,6 +1080,27 @@ def do_forms(backend, show_hidden=False):
 
 
 
+LINK_BATCH = 10
+
+
+def print_links(items, offset):
+    """打印一批链接，编号接续；返回下一批起点。"""
+    chunk = items[offset:offset + LINK_BATCH]
+    if not chunk:
+        print('没有更多链接')
+        return offset
+    for i, l in enumerate(chunk, offset + 1):
+        text = (l.get('text') or '').replace('\n', ' ').strip()[:40]
+        print('%d %s' % (i, text or '(无文字)'))
+        print('  %s' % (l.get('href') or ''))
+    nxt = offset + len(chunk)
+    if nxt < len(items):
+        print('共 %d 条，输入 l 0 看下一批' % len(items))
+    else:
+        print('共 %d 条，已到末尾' % len(items))
+    return nxt
+
+
 def do_links(backend, limit=30):
     for i, l in enumerate((backend.links() or [])[:limit]):
         print('%d. %s -> %s' % (i, (l.get('text') or '')[:60], l.get('href')))
@@ -1145,6 +1166,7 @@ def search_in_page(backend, keyword):
 
 def repl(backend, cookie_file=None, insecure=False):
     print('okwebview（后端 %s），? 看命令，q 退出。' % backend.name)
+    link_cache = {'items': None, 'offset': 0}
     while True:
         try:
             line = input('okwebview> ').strip()
@@ -1163,6 +1185,8 @@ def repl(backend, cookie_file=None, insecure=False):
                 print_help()
             elif cmd in ('open', 'o'):
                 backend.open(args[0])
+                link_cache['items'] = None
+                link_cache['offset'] = 0
             elif cmd in ('search', 'g'):
                 if not args:
                     print('用法: f 关键词')
@@ -1191,7 +1215,14 @@ def repl(backend, cookie_file=None, insecure=False):
             elif cmd == 'forms':
                 do_form_mode(backend)
             elif cmd == 'links':
-                do_links(backend)
+                if args and args[0] == '0':
+                    if link_cache['items'] is None:
+                        link_cache['items'] = backend.links() or []
+                    link_cache['offset'] = print_links(link_cache['items'],
+                                                       link_cache['offset'])
+                else:
+                    link_cache['items'] = backend.links() or []
+                    link_cache['offset'] = print_links(link_cache['items'], 0)
             elif cmd == 'fill':
                 do_fill(backend, args[0], ' '.join(args[1:]))
             elif cmd == 'click':
@@ -1261,7 +1292,7 @@ def print_help():
  i       标题
  u       地址
  f       表单
- l       链接
+ l / l 0 链接 / 下一批
  v 选择器 值  填值
  c 选择器     点击
  s 文件  截图
