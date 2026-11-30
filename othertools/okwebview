@@ -1013,11 +1013,33 @@ def search_url(keyword):
 
 ALIASES = {
     'o': 'open', 'j': 'js', 't': 'text', 'm': 'html', 'i': 'title',
-    'u': 'url', 'f': 'search', 'e': 'forms', 'l': 'links',
+    'u': 'url', 'f': 'forms', 'e': 'forms', 'g': 'search', 'l': 'links',
     'v': 'fill', 'c': 'click',
     's': 'shot', 'p': 'post', 'k': 'cookies', 'w': 'wait',
     'b': 'backend', 'q': 'quit', 'x': 'quit', 'h': 'help', '?': 'help',
 }
+
+
+SEARCH_BOX_JS = '''(function(kw){
+var el=document.querySelector(
+  'input[type=search],input[type=text],input[name=q],input[name=wd],input[name=word],input[name=query]');
+if(!el) return 'none';
+el.focus(); el.value=kw;
+el.dispatchEvent(new Event('input',{bubbles:true}));
+el.dispatchEvent(new Event('change',{bubbles:true}));
+var f=el.form;
+if(f){ if(f.requestSubmit){f.requestSubmit();}else{f.submit();} return 'form'; }
+var btn=document.querySelector('input[type=submit],button[type=submit]');
+if(btn){ btn.click(); return 'click'; }
+return 'typed';})(%s)'''
+
+
+def search_in_page(backend, keyword):
+    import json
+    try:
+        return backend.js(SEARCH_BOX_JS % json.dumps(keyword, ensure_ascii=False))
+    except Exception:
+        return 'none'
 
 
 def repl(backend, cookie_file=None, insecure=False):
@@ -1040,11 +1062,18 @@ def repl(backend, cookie_file=None, insecure=False):
                 print_help()
             elif cmd in ('open', 'o'):
                 backend.open(args[0])
-            elif cmd in ('search', 'f'):
+            elif cmd in ('search', 'g'):
                 if not args:
                     print('用法: f 关键词')
                 else:
-                    backend.open(search_url(' '.join(args)))
+                    keyword = ' '.join(args)
+                    mode = search_in_page(backend, keyword)
+                    if mode in ('form', 'click', 'typed'):
+                        print('已在当前页搜索: %s（%s）' % (keyword, mode))
+                        if mode == 'typed':
+                            backend.open(search_url(keyword))
+                    else:
+                        backend.open(search_url(keyword))
             elif cmd == 'js':
                 if not args:
                     print('用法: js 表达式')
@@ -1120,13 +1149,13 @@ def repl(backend, cookie_file=None, insecure=False):
 def print_help():
     print('''命令（左边单字母即可）:
  o URL   打开网页
- f 关键词 直接用搜索引擎搜
+ g 关键词 搜索
  j 表达式 执行 JS
  t       纯文本
  m       HTML
  i       标题
  u       地址
- e       表单
+ f       表单
  l       链接
  v 选择器 值  填值
  c 选择器     点击
