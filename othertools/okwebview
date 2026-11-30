@@ -1003,9 +1003,18 @@ def do_click(backend, selector):
     print(backend.js(script))
 
 
+SEARCH_URL = os.environ.get('OKWEBVIEW_SEARCH') or \
+    'https://cn.bing.com/search?q=%s'
+
+
+def search_url(keyword):
+    return SEARCH_URL % urllib.parse.quote(keyword)
+
+
 ALIASES = {
     'o': 'open', 'j': 'js', 't': 'text', 'm': 'html', 'i': 'title',
-    'u': 'url', 'f': 'forms', 'l': 'links', 'v': 'fill', 'c': 'click',
+    'u': 'url', 'f': 'search', 'e': 'forms', 'l': 'links',
+    'v': 'fill', 'c': 'click',
     's': 'shot', 'p': 'post', 'k': 'cookies', 'w': 'wait',
     'b': 'backend', 'q': 'quit', 'x': 'quit', 'h': 'help', '?': 'help',
 }
@@ -1031,6 +1040,11 @@ def repl(backend, cookie_file=None, insecure=False):
                 print_help()
             elif cmd in ('open', 'o'):
                 backend.open(args[0])
+            elif cmd in ('search', 'f'):
+                if not args:
+                    print('用法: f 关键词')
+                else:
+                    backend.open(search_url(' '.join(args)))
             elif cmd == 'js':
                 if not args:
                     print('用法: js 表达式')
@@ -1106,12 +1120,13 @@ def repl(backend, cookie_file=None, insecure=False):
 def print_help():
     print('''命令（左边单字母即可）:
  o URL   打开网页
+ f 关键词 直接用搜索引擎搜
  j 表达式 执行 JS
  t       纯文本
  m       HTML
  i       标题
  u       地址
- f       表单
+ e       表单
  l       链接
  v 选择器 值  填值
  c 选择器     点击
