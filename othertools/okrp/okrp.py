@@ -328,6 +328,23 @@ def cmd_symnat(args):
     return symnat_main(argv) or 0
 
 
+def cmd_dhtd(args):
+    """常驻 DHT 节点（bootstrap 点）。只做路由与信令存储，不承载流量。"""
+    import time as _t
+    from okrp_dht import DHTNode
+    seed, pub = load_privkey(args.key)
+    node = DHTNode(pub, seed, bind=args.bind, port=args.port,
+                   log=setup_log(args.log_level))
+    print('okrp dhtd 监听 %s:%d' % (args.bind, args.port), flush=True)
+    import threading as _th
+    _th.Thread(target=node.serve_forever, daemon=True).start()
+    try:
+        while True:
+            _t.sleep(5)
+    except KeyboardInterrupt:
+        return 0
+
+
 def cmd_tcpstun(args):
     import time as _t
     from okrp_tcpstun import serve_relay
@@ -486,6 +503,13 @@ def main(argv=None):
     sn = sub.add_parser('symnat', help='对称 NAT 打洞验证（本机用户态模拟）')
     sn.add_argument('--rounds', type=int, default=10, help='每组的打洞轮数')
     sn.set_defaults(func=cmd_symnat)
+
+    dd = sub.add_parser('dhtd', help='常驻 DHT 节点（bootstrap 点）')
+    dd.add_argument('-k', '--key', required=True)
+    dd.add_argument('--bind', default='0.0.0.0')
+    dd.add_argument('--port', type=int, default=7800)
+    dd.add_argument('--log-level', default='info')
+    dd.set_defaults(func=cmd_dhtd)
 
     ts = sub.add_parser('tcpstun', help='TCP 映射 relay（公网机器上跑）')
     ts.add_argument('--port', type=int, default=9201)
