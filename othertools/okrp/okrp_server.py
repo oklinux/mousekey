@@ -10,10 +10,11 @@ import threading
 import time
 
 from okrp_common import (T_CLOSE, T_DATA, T_HELLO, T_HELLO_ACK, T_OPEN,
-                         T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG,
-                         ed25519_sign, ed25519_verify, fingerprint, jdump,
+                         T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG, T_STREAM,
+                         VERSION, ed25519_sign, ed25519_verify, fingerprint, jdump,
                          jload, load_privkey, pack_frame, recv_frame,
-                         send_frame, setup_log)
+                         send_frame, setup_log, write_state_file)
+from okrp_crypto import Link, SessionKeys, x25519, x25519_keypair
 
 MAX_CHUNK = 65536
 
@@ -21,7 +22,8 @@ MAX_CHUNK = 65536
 class Server(object):
     def __init__(self, cfg, key_path, log=None):
         self.cfg = cfg
-        self.log = log or setup_log(cfg.get('log_level', 'info'))
+        self.log = log or setup_log(cfg.get('log_level', 'info'),
+                                    fmt=cfg.get('log_format', 'text'))
         self.seed, self.pub = load_privkey(key_path)
         self.log.info('服务端公钥指纹 %s', fingerprint(self.pub))
         self.whitelist = [x.strip() for x in cfg.get('ip_whitelist', '').split(',')
@@ -30,6 +32,13 @@ class Server(object):
         self.threads = []
         self.tunnels = {}
         self.lock = threading.Lock()
+        self.started = time.time()
+        self.conns = 0
+        self.active_streams = 0
+        self.bytes_in = 0
+        self.bytes_out = 0
+        self.rejected = 0
+        self.crypto_conns = 0
 
     def listen(self):
         addrs = [a.strip() for a in self.cfg['bind_addr'].split(',') if a.strip()]
@@ -136,29 +145,12 @@ class Server(object):
         conn = socket.create_connection((host, int(port)), 10)
         try:
             conn.settimeout(15)
-            ftype, payload = recv_frame(conn)
-            if ftype != T_HELLO:
-                raise ValueError('对端首帧不是 HELLO')
-            hello = jload(payload)
-            pub = base64.b64decode(hello['pub'])
-            nonce = base64.b64decode(hello['nonce'])
-            ts = hello.get('ts', 0)
-            msg = b'okrp-hello' + pub + nonce + str(ts).encode()
-            if not ed25519_verify(pub, msg, base64.b64decode(hello['sig'])):
-                raise ValueError('客户端签名校验失败')
-            snonce = os.urandom(16)
-            sts = int(time.time())
-            sig = ed25519_sign(self.seed, b'okrp-ack' + self.pub + snonce + str(sts).encode())
-            ack = {'v': 1, 'pub': base64.b64encode(self.pub).decode(),
-                   'nonce': base64.b64encode(snonce).decode(), 'ts': sts,
-                   'sig': base64.b64encode(sig).decode(),
-                   'dht_small': bool(self.cfg.get('dht_allow_small_traffic'))}
-            send_frame(conn, T_HELLO_ACK, jdump(ack))
-            conn.settimeout(None)
+            link, hello = self._do_handshake(conn, (host, int(port)))
             dev = hello.get('dev') or 'reverse'
-            self.log.info('反向拨号已接通 %s:%d 设备=%s 指纹=%s', host, int(port), dev,
-                          fingerprint(pub))
-            self._session(conn, dev)
+            self.log.info('反向拨号已接通 %s:%d 设备=%s 指纹=%s 加密=%d', host, int(port), dev,
+                          fingerprint(base64.b64decode(hello['pub'])),
+                          1 if link.encrypted else 0)
+            self._session(link, dev)
         finally:
             try:
                 conn.close()
@@ -205,8 +197,63 @@ class Server(object):
             threading.Thread(target=job, args=(host, port), daemon=True).start()
             time.sleep(0.1)
 
+    def snapshot(self):
+        """给状态文件和 HTTP 接口用的运行快照（供 agent 直接读取）。"""
+        with self.lock:
+            now = int(time.time())
+            return {
+                'okrp': VERSION, 'role': 'srv', 'pid': os.getpid(), 'ts': now,
+                'started': int(self.started), 'uptime': now - int(self.started),
+                'bind': self.cfg.get('bind_addr'),
+                'port': self.cfg.get('control_port'),
+                'dev': self.cfg.get('dev') or socket.gethostname(),
+                'fingerprint': fingerprint(self.pub),
+                'crypto_enable': bool(self.cfg.get('crypto_enable', True)),
+                'crypto_required': bool(self.cfg.get('crypto_required')),
+                'mux_enable': bool(self.cfg.get('mux_enable', True)),
+                'conns': self.conns, 'crypto_conns': self.crypto_conns,
+                'active_streams': self.active_streams,
+                'bytes_in': self.bytes_in, 'bytes_out': self.bytes_out,
+                'rejected': self.rejected,
+            }
+
+    def _state_loop(self):
+        while True:
+            write_state_file('server-state.json', self.snapshot())
+            time.sleep(3)
+
+    def _status_http(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        addr = (self.cfg.get('status_addr') or '').strip()
+        host, _, port = addr.rpartition(':')
+        host = host.strip('[]') or '127.0.0.1'
+        me = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = jdump(me.snapshot())
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        try:
+            httpd = HTTPServer((host, int(port)), Handler)
+        except Exception as e:
+            self.log.warning('状态接口 %s 启动失败: %s', addr, e)
+            return
+        self.log.info('状态接口 http://%s/ （只读 JSON，建议只绑回环）', addr)
+        httpd.serve_forever()
+
     def serve_forever(self):
         socks = self.listen()
+        threading.Thread(target=self._state_loop, daemon=True).start()
+        if self.cfg.get('status_addr'):
+            threading.Thread(target=self._status_http, daemon=True).start()
         # 每 5 秒回收一次空闲状态
         for s in socks:
             t = threading.Thread(target=self._accept_loop, args=(s,), daemon=True)
@@ -226,6 +273,8 @@ class Server(object):
                 return
             if not self._allowed(addr[0]):
                 self.log.warning('拒绝不在白名单的地址 %s', addr[0])
+                with self.lock:
+                    self.rejected += 1
                 conn.close()
                 continue
             threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
@@ -250,39 +299,65 @@ class Server(object):
                 continue
         return False
 
+    def _do_handshake(self, conn, addr=None):
+        """服务端侧握手：验签 + 协商加密，返回 (Link, hello 字典)。失败抛异常。"""
+        conn.settimeout(None)
+        ftype, payload = recv_frame(conn)
+        if ftype != T_HELLO:
+            raise ValueError('首帧不是 HELLO')
+        hello = jload(payload)
+        ver = int(hello.get('v', 1))
+        if ver not in (1, 2):
+            raise ValueError('协议版本不支持: %s' % ver)
+        pub = base64.b64decode(hello['pub'])
+        nonce = base64.b64decode(hello['nonce'])
+        ts = hello.get('ts', 0)
+        if abs(time.time() - ts) > 300:
+            self.log.warning('握手时间戳偏差过大: %s', ts)
+        cxp = b''
+        if ver >= 2:
+            cxp = base64.b64decode(hello.get('xpk') or '')
+        msg = b'okrp-hello' + pub + nonce + str(ts).encode() + cxp
+        if not ed25519_verify(pub, msg, base64.b64decode(hello['sig'])):
+            raise ValueError('客户端签名校验失败')
+        snonce = os.urandom(16)
+        sts = int(time.time())
+        xsk, xpk = x25519_keypair()
+        sig = ed25519_sign(self.seed,
+                           b'okrp-ack' + self.pub + snonce + str(sts).encode() + xpk)
+        want = bool(self.cfg.get('crypto_enable', True))
+        ack = {'v': 2, 'pub': base64.b64encode(self.pub).decode(),
+               'nonce': base64.b64encode(snonce).decode(), 'ts': sts,
+               'xpk': base64.b64encode(xpk).decode(),
+               'crypto': 1 if (want and ver >= 2 and len(cxp) == 32
+                                and hello.get('crypto')) else 0,
+               'mux': 1 if self.cfg.get('mux_enable', True) else 0,
+               'sig': base64.b64encode(sig).decode(),
+               'dht_small': bool(self.cfg.get('dht_allow_small_traffic'))}
+        send_frame(conn, T_HELLO_ACK, jdump(ack))
+        cipher = None
+        if ack['crypto']:
+            shared = x25519(xsk, cxp)
+            cipher = SessionKeys.derive(shared, nonce, snonce).server_side()
+        elif self.cfg.get('crypto_required'):
+            conn.close()
+            raise ValueError('服务端要求加密，但客户端未启用')
+        conn.settimeout(None)
+        return Link(conn, cipher), hello
+
     def _handle(self, conn, addr):
         self.log.info('接入 %s:%d', addr[0], addr[1])
         try:
-            conn.settimeout(None)
-            ftype, payload = recv_frame(conn)
-            if ftype != T_HELLO:
-                conn.close()
-                return
-            hello = jload(payload)
-            if hello.get('v') != 1:
-                conn.close()
-                return
-            pub = base64.b64decode(hello['pub'])
-            nonce = base64.b64decode(hello['nonce'])
-            ts = hello.get('ts', 0)
-            if abs(time.time() - ts) > 300:
-                self.log.warning('握手时间戳偏差过大: %s', ts)
-            msg = b'okrp-hello' + pub + nonce + str(ts).encode()
-            if not ed25519_verify(pub, msg, base64.b64decode(hello['sig'])):
-                self.log.warning('客户端签名校验失败 %s', addr[0])
-                conn.close()
-                return
-            self.log.info('客户端 %s 设备=%s 指纹=%s', addr[0], hello.get('dev'),
-                          fingerprint(pub))
-            snonce = os.urandom(16)
-            sts = int(time.time())
-            sig = ed25519_sign(self.seed, b'okrp-ack' + self.pub + snonce + str(sts).encode())
-            ack = {'v': 1, 'pub': base64.b64encode(self.pub).decode(),
-                   'nonce': base64.b64encode(snonce).decode(), 'ts': sts,
-                   'sig': base64.b64encode(sig).decode(),
-                   'dht_small': bool(self.cfg.get('dht_allow_small_traffic'))}
-            send_frame(conn, T_HELLO_ACK, jdump(ack))
-            self._session(conn, hello.get('dev', ''))
+            link, hello = self._do_handshake(conn, addr)
+            with self.lock:
+                self.conns += 1
+                if link.encrypted:
+                    self.crypto_conns += 1
+            self.log.info('客户端 %s 设备=%s 指纹=%s 加密=%d mux=%d', addr[0],
+                          hello.get('dev'), fingerprint(base64.b64decode(hello['pub'])),
+                          1 if link.encrypted else 0,
+                          1 if hello.get('v', 1) >= 2 else 0)
+            self._session(link, hello.get('dev', ''))
         except Exception as e:
             self.log.warning('连接 %s 出错: %s', addr[0], e)
         finally:
@@ -291,10 +366,17 @@ class Server(object):
             except Exception:
                 pass
 
-    def _session(self, conn, dev, send_lock=None):
-        target = None
-        send_lock = send_lock or threading.Lock()
+    def _session(self, link, dev):
+        """一条控制连接上的会话：兼容单流（T_OPEN/T_DATA）与多路复用（T_STREAM）。"""
+        send_lock = threading.Lock()
         dead = threading.Event()
+        single = {'sock': None}
+        streams = {}
+        streams_lock = threading.Lock()
+
+        def send(ftype, payload=b''):
+            with send_lock:
+                link.send(ftype, payload)
 
         def heartbeat():
             while not dead.is_set():
@@ -302,73 +384,150 @@ class Server(object):
                 if dead.is_set():
                     return
                 try:
-                    with send_lock:
-                        send_frame(conn, T_PING, b'')
+                    send(T_PING, b'')
                 except Exception:
                     dead.set()
                     return
 
-        def pump(src):
+        def pump_single(src):
             try:
                 while not dead.is_set():
                     data = src.recv(MAX_CHUNK)
                     if not data:
                         break
-                    with send_lock:
-                        send_frame(conn, T_DATA, data)
+                    send(T_DATA, data)
+                    self.bytes_out += len(data)
             except Exception:
                 pass
             finally:
                 dead.set()
-                with send_lock:
-                    try:
-                        send_frame(conn, T_CLOSE, b'')
-                    except Exception:
-                        pass
+                try:
+                    send(T_CLOSE, b'')
+                except Exception:
+                    pass
+
+        def pump_stream(sid, src):
+            try:
+                while not dead.is_set():
+                    data = src.recv(MAX_CHUNK)
+                    if not data:
+                        break
+                    send(T_STREAM, struct.pack('>IB', sid, 2) + data)
+                    self.bytes_out += len(data)
+            except Exception:
+                pass
+            finally:
+                try:
+                    send(T_STREAM, struct.pack('>IB', sid, 3))
+                except Exception:
+                    pass
+                with streams_lock:
+                    streams.pop(sid, None)
+                with self.lock:
+                    self.active_streams = max(0, self.active_streams - 1)
+                try:
+                    src.close()
+                except Exception:
+                    pass
+
+        def open_stream(sid, req):
+            lport = int(req.get('lport', 0))
+            host = req.get('host') or '127.0.0.1'
+            try:
+                src = socket.create_connection((host, lport), 10)
+                src.settimeout(None)
+            except Exception as e:
+                self.log.warning('流 %d 连接目标 %s:%d 失败: %s', sid, host, lport, e)
+                try:
+                    send(T_STREAM, struct.pack('>IB', sid, 5) + jdump({'why': str(e)}))
+                except Exception:
+                    pass
+                return
+            with streams_lock:
+                streams[sid] = src
+            with self.lock:
+                self.active_streams += 1
+            send(T_STREAM, struct.pack('>IB', sid, 4) + jdump({'lport': lport}))
+            self.log.info('多路流建立 设备=%s 流=%d -> %s:%d', dev, sid, host, lport)
+            threading.Thread(target=pump_stream, args=(sid, src), daemon=True).start()
 
         threading.Thread(target=heartbeat, daemon=True).start()
         try:
             while not dead.is_set():
-                ftype, payload = recv_frame(conn)
+                ftype, payload = link.recv()
                 if ftype is None:
                     break
                 if ftype == T_PING:
-                    with send_lock:
-                        send_frame(conn, T_PONG, b'')
+                    send(T_PONG, b'')
                 elif ftype == T_OPEN:
                     req = jload(payload)
                     lport = int(req.get('lport', 0))
                     host = req.get('host') or '127.0.0.1'
                     if not lport:
-                        with send_lock:
-                            send_frame(conn, T_OPEN_FAIL, jdump({'why': 'no lport'}))
+                        send(T_OPEN_FAIL, jdump({'why': 'no lport'}))
                         continue
                     try:
                         target = socket.create_connection((host, lport), 10)
                         target.settimeout(None)
                     except Exception as e:
                         self.log.warning('连接目标 %s:%d 失败: %s', host, lport, e)
-                        with send_lock:
-                            send_frame(conn, T_OPEN_FAIL, jdump({'why': str(e)}))
+                        send(T_OPEN_FAIL, jdump({'why': str(e)}))
                         continue
-                    with send_lock:
-                        send_frame(conn, T_OPEN_OK, jdump({'lport': lport}))
+                    single['sock'] = target
+                    send(T_OPEN_OK, jdump({'lport': lport}))
                     self.log.info('隧道建立 %s -> %s:%d', dev, host, lport)
-                    threading.Thread(target=pump, args=(target,), daemon=True).start()
+                    threading.Thread(target=pump_single, args=(target,), daemon=True).start()
                 elif ftype == T_DATA:
-                    if target:
+                    t = single['sock']
+                    if t:
                         try:
-                            target.sendall(payload)
+                            t.sendall(payload)
+                            self.bytes_in += len(payload)
                         except Exception:
                             break
                 elif ftype == T_CLOSE:
                     break
+                elif ftype == T_STREAM:
+                    if len(payload) < 5:
+                        continue
+                    sid, flags = struct.unpack('>IB', payload[:5])
+                    body = payload[5:]
+                    if flags == 1:
+                        threading.Thread(target=open_stream,
+                                         args=(sid, jload(body)), daemon=True).start()
+                    elif flags == 2:
+                        with streams_lock:
+                            t = streams.get(sid)
+                        if t:
+                            try:
+                                t.sendall(body)
+                                self.bytes_in += len(body)
+                            except Exception:
+                                pass
+                    elif flags == 3:
+                        with streams_lock:
+                            t = streams.pop(sid, None)
+                        if t:
+                            try:
+                                t.close()
+                            except Exception:
+                                pass
+                            with self.lock:
+                                self.active_streams = max(0, self.active_streams - 1)
                 elif ftype in (T_HELLO_ACK, T_OPEN_OK, T_OPEN_FAIL):
                     continue
         finally:
             dead.set()
-            if target:
+            if single['sock']:
                 try:
-                    target.close()
+                    single['sock'].close()
+                except Exception:
+                    pass
+            with streams_lock:
+                items = list(streams.items())
+                streams.clear()
+            for _, t in items:
+                try:
+                    t.close()
                 except Exception:
                     pass

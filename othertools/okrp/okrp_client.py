@@ -6,18 +6,155 @@ import base64
 import collections
 import json
 import os
+import queue
 import socket
+import struct
 import threading
 import time
 
 from okrp_common import (T_CLOSE, T_DATA, T_HELLO, T_HELLO_ACK, T_OPEN,
-                         T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG,
-                         ed25519_sign, ed25519_verify, fingerprint, jdump,
+                         T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG, T_STREAM,
+                         VERSION, ed25519_sign, ed25519_verify, fingerprint, jdump,
                          jload, load_okr, load_privkey, recv_frame, send_frame,
-                         setup_log)
+                         setup_log, write_state_file)
+from okrp_crypto import Link, SessionKeys, x25519, x25519_keypair
 
 MAX_CHUNK = 65536
 STATE_DIR = '/run/okrp'
+
+# 多路复用帧标志
+F_OPEN, F_DATA, F_CLOSE, F_OK, F_FAIL = 1, 2, 3, 4, 5
+
+
+class MuxUnavailable(Exception):
+    """服务端不支持多路复用，回退到单流。"""
+    pass
+
+
+class Stream(object):
+    """一条复用流：本地连接与远端之间的一对队列。"""
+
+    def __init__(self, sid, conn):
+        self.sid = sid
+        self.conn = conn
+        self.q = queue.Queue(maxsize=256)
+        self.open_ev = threading.Event()
+        self.open_err = None
+        self.closed = False
+        self.bytes_in = 0
+        self.bytes_out = 0
+
+    def opened(self, ok, why=None):
+        if not ok:
+            self.open_err = why or 'unknown'
+        self.open_ev.set()
+
+    def feed(self, data):
+        if self.closed:
+            return
+        try:
+            self.q.put(data, timeout=60)
+        except queue.Full:
+            self.close()
+        self.bytes_in += len(data)
+
+    def send_data(self, data):
+        if self.closed:
+            return
+        self.conn.send(self.sid, F_DATA, data)
+        self.bytes_out += len(data)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.open_ev.set()
+        try:
+            self.q.put_nowait(None)
+        except queue.Full:
+            pass
+
+
+class MuxConn(object):
+    """一条物理连接上复用多条流，读取线程统一分派。"""
+
+    def __init__(self, link, log):
+        self.link = link
+        self.log = log
+        self.send_lock = threading.Lock()
+        self.streams = {}
+        self.lock = threading.Lock()
+        self.next_sid = 1
+        self.dead = False
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def send(self, sid, flags, body=b''):
+        with self.send_lock:
+            self.link.send(T_STREAM, struct.pack('>IB', sid, flags) + body)
+
+    def open(self, lport, timeout=20):
+        with self.lock:
+            sid = self.next_sid
+            self.next_sid += 1
+            st = Stream(sid, self)
+            self.streams[sid] = st
+        try:
+            self.send(sid, F_OPEN, jdump({'lport': lport}))
+        except Exception:
+            with self.lock:
+                self.streams.pop(sid, None)
+            raise
+        if not st.open_ev.wait(timeout):
+            with self.lock:
+                self.streams.pop(sid, None)
+            raise ValueError('多路流打开超时')
+        if st.open_err:
+            with self.lock:
+                self.streams.pop(sid, None)
+            raise ValueError('多路流打开失败: %s' % st.open_err)
+        return st
+
+    def _reader(self):
+        try:
+            while True:
+                ftype, payload = self.link.recv()
+                if ftype is None:
+                    break
+                if ftype == T_PING:
+                    self.link.send(T_PONG, b'')
+                    continue
+                if ftype != T_STREAM or len(payload) < 5:
+                    continue
+                sid, flags = struct.unpack('>IB', payload[:5])
+                body = payload[5:]
+                with self.lock:
+                    st = self.streams.get(sid)
+                if st is None:
+                    continue
+                if flags == F_DATA:
+                    st.feed(body)
+                elif flags == F_OK:
+                    st.opened(True)
+                elif flags == F_FAIL:
+                    try:
+                        why = jload(body).get('why')
+                    except Exception:
+                        why = ''
+                    st.opened(False, why)
+                elif flags == F_CLOSE:
+                    st.close()
+                    with self.lock:
+                        self.streams.pop(sid, None)
+        except Exception as e:
+            if not self.dead:
+                self.log.warning('多路连接中断: %s', e)
+        finally:
+            self.dead = True
+            with self.lock:
+                items = list(self.streams.values())
+                self.streams.clear()
+            for st in items:
+                st.close()
 
 
 class Tunnel(object):
@@ -44,6 +181,17 @@ class Tunnel(object):
         self.reverse = bool(reverse)
         self.pool = collections.deque()
         self.pool_cond = threading.Condition()
+        self.crypto = str(link.get('crypto', '1')).lower() not in ('0', 'false', 'no', 'off')
+        self.require_crypto = str(link.get('crypto_required', '0')).lower() in (
+            '1', 'true', 'yes', 'on')
+        self.encrypted = False
+        self.mux = str(link.get('mux', '1')).lower() not in ('0', 'false', 'no', 'off')
+        self.mux_ok = False
+        self.mux_conns = []
+        self.bytes_in = 0
+        self.bytes_out = 0
+        self.streams = 0
+        self.last_error = ''
 
     # ---- 建一条到服务端的隧道连接
     def connect_backend(self):
@@ -69,10 +217,13 @@ class Tunnel(object):
     def _handshake(self, sock):
         nonce = os.urandom(16)
         ts = int(time.time())
-        msg = b'okrp-hello' + self.pub + nonce + str(ts).encode()
-        hello = {'v': 1, 'dev': socket.gethostname(), 'link': self.link_name,
+        xsk, xpk = x25519_keypair()
+        msg = b'okrp-hello' + self.pub + nonce + str(ts).encode() + xpk
+        hello = {'v': 2, 'dev': socket.gethostname(), 'link': self.link_name,
                  'pub': base64.b64encode(self.pub).decode(),
                  'nonce': base64.b64encode(nonce).decode(), 'ts': ts,
+                 'xpk': base64.b64encode(xpk).decode(),
+                 'crypto': 1 if self.crypto else 0,
                  'sig': base64.b64encode(ed25519_sign(self.seed, msg)).decode()}
         send_frame(sock, T_HELLO, jdump(hello))
         ftype, payload = recv_frame(sock)
@@ -83,25 +234,38 @@ class Tunnel(object):
         spub = base64.b64decode(ack['pub'])
         snonce = base64.b64decode(ack['nonce'])
         sts = str(ack['ts']).encode()
-        if not ed25519_verify(spub, b'okrp-ack' + spub + snonce + sts,
-                              base64.b64decode(ack['sig'])):
+        sigmsg = b'okrp-ack' + spub + snonce + sts
+        axpk = b''
+        if int(ack.get('v', 1)) >= 2:
+            axpk = base64.b64decode(ack.get('xpk') or '')
+            sigmsg += axpk
+        if not ed25519_verify(spub, sigmsg, base64.b64decode(ack['sig'])):
             sock.close()
             raise ValueError('服务端签名校验失败')
         fp = fingerprint(spub)
         if self.expect_fp and fp != self.expect_fp:
             sock.close()
             raise ValueError('服务端指纹不匹配: %s != %s' % (fp, self.expect_fp))
+        cipher = None
+        if ack.get('crypto') and self.crypto and len(axpk) == 32:
+            shared = x25519(xsk, axpk)
+            cipher = SessionKeys.derive(shared, nonce, snonce).client_side()
+            self.encrypted = True
+        elif self.require_crypto:
+            sock.close()
+            raise ValueError('本地要求加密，但服务端未启用')
+        self.mux_ok = bool(ack.get('mux')) and self.mux
         sock.settimeout(None)
-        return sock
+        return Link(sock, cipher)
 
-    def open_tunnel(self, sock, lport):
-        send_frame(sock, T_OPEN, jdump({'lport': lport}))
+    def open_tunnel(self, link, lport):
+        link.send(T_OPEN, jdump({'lport': lport}))
         while True:
-            ftype, payload = recv_frame(sock)
+            ftype, payload = link.recv()
             if ftype is None:
                 raise ValueError('连接被关闭')
             if ftype == T_PING:
-                send_frame(sock, T_PONG, b'')
+                link.send(T_PONG, b'')
                 continue
             if ftype == T_OPEN_OK:
                 return True
@@ -109,49 +273,70 @@ class Tunnel(object):
                 raise ValueError('目标端口不可达: %s' % jload(payload).get('why'))
 
     def handle_local(self, local, lport):
-        sock = None
+        link = None
+        if self.mux:
+            try:
+                mc = self._mux_conn()
+                st = mc.open(lport)
+            except MuxUnavailable:
+                pass
+            except Exception as e:
+                self.log.warning('%s 多路流失败: %s', self.conf['name'], e)
+                self.state = 'failed'
+                self.last_error = str(e)
+                try:
+                    local.close()
+                except Exception:
+                    pass
+                return
+            else:
+                self.state = 'connected'
+                self.conns += 1
+                self.log.info('本地连接 %s 复用流 %d', self.conf['name'], st.sid)
+                return self._run_stream(local, st)
         try:
             last = None
             if self.reverse:
-                sock = self._take_reverse(wait=30)
-                if sock is None:
+                link = self._take_reverse(wait=30)
+                if link is None:
                     raise ValueError('30 秒内没有反向连接可用')
                 self.link_type = 'reverse'
             for attempt in range(0 if self.reverse else 3):
                 try:
-                    sock = self.connect_backend()
-                    self.open_tunnel(sock, lport)
+                    link = self.connect_backend()
+                    self.open_tunnel(link, lport)
                     break
                 except Exception as e:
                     last = e
-                    if sock:
+                    if link:
                         try:
-                            sock.close()
+                            link.close()
                         except Exception:
                             pass
-                        sock = None
+                        link = None
                     time.sleep(1 + attempt)
-            if sock is None and not self.reverse:
+            if link is None and not self.reverse:
                 raise last or ValueError('连接失败')
             if self.reverse:
-                self.open_tunnel(sock, lport)     # 反向连接已在池里握过手，直接发 OPEN
+                self.open_tunnel(link, lport)     # 反向连接已在池里握过手，直接发 OPEN
             self.state = 'connected'
             self.conns += 1
         except Exception as e:
             self.log.warning('%s 隧道失败: %s', self.conf['name'], e)
             self.state = 'failed'
+            self.last_error = str(e)
             try:
                 local.close()
             except Exception:
                 pass
-            if sock:
-                sock.close()
+            if link:
+                link.close()
             return
 
-        self._pump(local, sock)
+        self._pump(local, link)
 
     # ---- 双泵，正常/反向共用
-    def _pump(self, local, sock):
+    def _pump(self, local, link):
         dead = threading.Event()
         send_lock = threading.Lock()
 
@@ -162,28 +347,30 @@ class Tunnel(object):
                     if not d:
                         break
                     with send_lock:
-                        send_frame(sock, T_DATA, d)
+                        link.send(T_DATA, d)
+                    self.bytes_out += len(d)
             except Exception:
                 pass
             finally:
                 dead.set()
                 with send_lock:
                     try:
-                        send_frame(sock, T_CLOSE, b'')
+                        link.send(T_CLOSE, b'')
                     except Exception:
                         pass
 
         def down():          # 远端 -> 本地
             try:
                 while not dead.is_set():
-                    ftype, payload = recv_frame(sock)
+                    ftype, payload = link.recv()
                     if ftype is None:
                         break
                     if ftype == T_DATA:
                         local.sendall(payload)
+                        self.bytes_in += len(payload)
                     elif ftype == T_PING:
                         with send_lock:
-                            send_frame(sock, T_PONG, b'')
+                            link.send(T_PONG, b'')
                     elif ftype in (T_CLOSE,):
                         break
             except Exception:
@@ -198,11 +385,85 @@ class Tunnel(object):
         threading.Thread(target=up, daemon=True).start()
         threading.Thread(target=down, daemon=True).start()
 
+    # ---- 多路复用：物理连接池 + 流
+    def _mux_conn(self):
+        alive = [c for c in self.mux_conns if not c.dead]
+        if alive:
+            return alive[0]
+        mcl = []
+        last = None
+        for attempt in range(3):
+            try:
+                link = self.connect_backend()
+                if not self.mux_ok:
+                    try:
+                        link.close()
+                    except Exception:
+                        pass
+                    raise MuxUnavailable('服务端未启用多路复用')
+                mc = MuxConn(link, self.log)
+                mcl.append(mc)
+                break
+            except MuxUnavailable:
+                raise
+            except Exception as e:
+                last = e
+                time.sleep(1 + attempt)
+        else:
+            raise last or ValueError('多路连接建立失败')
+        self.mux_conns = alive + mcl
+        if len(self.mux_conns) > 4:
+            self.mux_conns = self.mux_conns[-4:]
+        return self.mux_conns[0]
+
+    def _run_stream(self, local, st):
+        """把一条本地连接接到复用流上，两个方向各一个线程。"""
+        def down():
+            while True:
+                try:
+                    d = st.q.get(timeout=3600)
+                except queue.Empty:
+                    break
+                if d is None:
+                    break
+                try:
+                    local.sendall(d)
+                except Exception:
+                    break
+                self.bytes_in += len(d)
+            try:
+                local.close()
+            except Exception:
+                pass
+            st.close()
+
+        def up():
+            try:
+                while not st.closed:
+                    d = local.recv(MAX_CHUNK)
+                    if not d:
+                        break
+                    st.send_data(d)
+                    self.bytes_out += len(d)
+            except Exception:
+                pass
+            finally:
+                try:
+                    st.conn.send(st.sid, F_CLOSE)
+                except Exception:
+                    pass
+                st.close()
+                with self.pool_cond:
+                    self.streams = sum(len(c.streams) for c in self.mux_conns if not c.dead)
+
+        threading.Thread(target=down, daemon=True).start()
+        up()
+
     # ---- 反向拨号：服务端拨进来，握手后入池，本地连接来取
     def add_reverse(self, sock):
         """已由服务端主动拨入并完成握手的连接，放进池子等本地连接取用。"""
         try:
-            sock = self._handshake(sock)
+            link = self._handshake(sock)
         except Exception as e:
             self.log.warning('反向连接握手失败: %s', e)
             try:
@@ -211,7 +472,7 @@ class Tunnel(object):
                 pass
             return False
         with self.pool_cond:
-            self.pool.append(sock)
+            self.pool.append(link)
             self.pool_cond.notify()
         self.state = 'reverse-ready'
         return True
@@ -311,24 +572,17 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
 
 
 def write_state(tunnels):
-    try:
-        d = STATE_DIR
-        try:
-            if not os.path.isdir(d):
-                os.makedirs(d, 0o700)
-        except OSError:
-            d = os.path.expanduser('~/.okrp')
-            if not os.path.isdir(d):
-                os.makedirs(d, 0o700)
-        data = {'pid': os.getpid(), 'ts': int(time.time()),
-                'tunnels': [{'name': t.conf['name'], 'fport': t.conf['fport'],
-                             'lport': t.conf['lport'], 'link': t.link_name,
-                             'state': t.state, 'conns': t.conns,
-                             'local': t.addr[0] + ':' + str(t.addr[1])} for t in tunnels]}
-        tmp = os.path.join(d, '.state.tmp')
-        with open(tmp, 'w') as f:
-            json.dump(data, f, ensure_ascii=False)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, os.path.join(d, 'state.json'))
-    except Exception:
-        pass
+    data = {'okrp': VERSION, 'role': 'cli', 'pid': os.getpid(),
+            'ts': int(time.time()),
+            'tunnels': [{'name': t.conf['name'], 'fport': t.conf['fport'],
+                         'lport': t.conf['lport'], 'link': t.link_name,
+                         'state': t.state, 'conns': t.conns,
+                         'local': t.addr[0] + ':' + str(t.addr[1]),
+                         'encrypted': bool(t.encrypted),
+                         'mux': bool(t.mux_ok),
+                         'bytes_in': t.bytes_in, 'bytes_out': t.bytes_out,
+                         'streams': sum(len(c.streams) for c in t.mux_conns
+                                        if not c.dead),
+                         'last_error': t.last_error}
+                        for t in tunnels]}
+    write_state_file('state.json', data)

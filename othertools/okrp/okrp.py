@@ -11,9 +11,10 @@ import sys
 import time
 
 from okrp_common import (fingerprint, load_okr, load_privkey, load_server_ini,
+                         read_state_file, state_dir,
                          parse_openssh_pub, setup_log)
 
-VERSION = '0.3.2'
+from okrp_common import VERSION  # noqa: E402
 DEFAULT_KEY = os.path.expanduser('~/.ssh/id_ed25519')
 DEFAULT_SRV = '/etc/okrp/server.ini'
 
@@ -35,7 +36,8 @@ def cmd_srv(args):
     if not os.path.exists(os.path.expanduser(key)):
         print('找不到服务端私钥: %s' % key, file=sys.stderr)
         return 2
-    setup_log(cfg.get('log_level', 'info')).info('okrp srv %s 启动', VERSION)
+    setup_log(cfg.get('log_level', 'info'),
+              fmt=cfg.get('log_format', 'text')).info('okrp srv %s 启动', VERSION)
     srv = Server(cfg, key)
     p2p = getattr(args, 'p2p_port', 0) or int(cfg.get('p2p_port', 0) or 0)
     if p2p:
@@ -227,17 +229,52 @@ def _state():
 
 
 def cmd_status(args):
-    st = _state()
-    if not st:
-        print('没有运行中的 cli（读不到状态文件 /run/okrp/state.json 或 ~/.okrp/state.json）')
+    """查看运行状态：默认人读，--json 输出机器可读 JSON（供 agent 解析）。"""
+    cli = read_state_file('state.json')
+    srv = read_state_file('server-state.json')
+    if getattr(args, 'role', 'all') == 'srv':
+        cli = None
+    elif getattr(args, 'role', 'all') == 'cli':
+        srv = None
+    if not cli and not srv:
+        if getattr(args, 'json', False):
+            print(json.dumps({'okrp': VERSION, 'running': False}, ensure_ascii=False))
+            return 1
+        print('没有运行中的 okrp 进程（读不到 %s/state.json 或 server-state.json）'
+              % state_dir())
+        return 1
+    data = {'okrp': VERSION, 'cli': cli, 'srv': srv}
+    if getattr(args, 'json', False):
+        print(json.dumps(data, ensure_ascii=False, indent=2))
         return 0
-    print('pid %s  更新于 %s' % (st.get('pid'), st.get('ts')))
-    print('%-10s %-6s %-6s %-8s %-12s %s' % ('name', 'fport', 'lport', 'link', 'state', 'conns'))
-    for t in st.get('tunnels', []):
-        print('%-10s %-6s %-6s %-8s %-12s %s' % (
-            t.get('name'), t.get('fport'), t.get('lport'), t.get('link'),
-            t.get('state'), t.get('conns')))
+    if srv:
+        print('服务端 pid %s  %s:%s  设备 %s  加密%s  mux%s' % (
+            srv.get('pid'), srv.get('bind'), srv.get('port'), srv.get('dev'),
+            '开' if srv.get('crypto_enable') else '关',
+            '开' if srv.get('mux_enable') else '关'))
+        print('  连接 %s（加密 %s） 在途流 %s 入 %s 字节 出 %s 字节 拒绝 %s' % (
+            srv.get('conns'), srv.get('crypto_conns'), srv.get('active_streams'),
+            srv.get('bytes_in'), srv.get('bytes_out'), srv.get('rejected')))
+    if cli:
+        print('客户端 pid %s  更新于 %s' % (cli.get('pid'), cli.get('ts')))
+        print('%-10s %-6s %-6s %-9s %-10s %-6s %-6s %-8s %s' % (
+            'name', 'fport', 'lport', 'link', 'state', 'conns', 'streams', 'enc/mux', 'bytes'))
+        for t in cli.get('tunnels', []):
+            print('%-10s %-6s %-6s %-9s %-10s %-6s %-6s %-8s %s/%s' % (
+                t.get('name'), t.get('fport'), t.get('lport'), t.get('link'),
+                t.get('state'), t.get('conns'), t.get('streams'),
+                'E' if t.get('encrypted') else '-',
+                'M' if t.get('mux') else '-',
+                '%s/%s' % (t.get('bytes_in'), t.get('bytes_out'))))
+            if t.get('last_error'):
+                print('            最近错误: %s' % t.get('last_error'))
     return 0
+
+
+def cmd_symnat(args):
+    from okrp_symnat import main as symnat_main
+    argv = ['--rounds', str(getattr(args, 'rounds', 10))]
+    return symnat_main(argv) or 0
 
 
 def cmd_keyinfo(args):
@@ -374,7 +411,14 @@ def main(argv=None):
                    help='反向拨号：本机监听该端口等 srv 拨入，并把地址通告到 DHT')
     c.set_defaults(func=cmd_cli)
 
+    sn = sub.add_parser('symnat', help='对称 NAT 打洞验证（本机用户态模拟）')
+    sn.add_argument('--rounds', type=int, default=10, help='每组的打洞轮数')
+    sn.set_defaults(func=cmd_symnat)
+
     st = sub.add_parser('status', help='查看隧道状态')
+    st.add_argument('--json', action='store_true', help='输出机器可读 JSON')
+    st.add_argument('--role', choices=['all', 'cli', 'srv'], default='all',
+                    help='只看某一侧')
     st.set_defaults(func=cmd_status)
 
     k = sub.add_parser('keyinfo', help='查看本机公钥与指纹')

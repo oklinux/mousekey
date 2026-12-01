@@ -3,6 +3,7 @@
 """okrp 公共模块：SSH 密钥解析、Ed25519 签名/验签、报文编解码、配置解析、日志。"""
 
 import base64
+import errno
 import hashlib
 import json
 import logging
@@ -193,6 +194,8 @@ def load_privkey(path):
 
 # ---------------------------------------------------------------- 报文
 T_HELLO, T_HELLO_ACK, T_OPEN, T_OPEN_OK, T_OPEN_FAIL, T_DATA, T_CLOSE, T_PING, T_PONG = range(1, 10)
+T_ENC = 10        # 加密帧（阶段5）
+T_STREAM = 11     # 多路复用帧（阶段5）
 
 
 def pack_frame(ftype, payload=b''):
@@ -272,6 +275,9 @@ def load_okr(path):
                 'dev': kv.get('dev', ''),
                 'dht': kv.get('dht', ''),
                 'dht_port': int(kv.get('dht_port', 0) or 0),
+                'crypto': kv.get('crypto', '1'),
+                'crypto_required': kv.get('crypto_required', '0'),
+                'mux': kv.get('mux', '1'),
             }
     if not links:
         raise ValueError('%s 缺少 [link] 段' % path)
@@ -282,7 +288,9 @@ def load_server_ini(path):
     cfg = {'log_level': 'info', 'bind_addr': '::,0.0.0.0',
            'control_port': 7000, 'ip_whitelist': '',
            'dht_enable': True, 'dht_allow_small_traffic': True,
-           'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'dev': '', 'announce_host': '', 'host_key': ''}
+           'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'dev': '', 'announce_host': '',
+           'host_key': '', 'crypto_enable': True, 'crypto_required': False,
+           'log_format': 'text', 'status_addr': '', 'mux_enable': True}
     if not os.path.exists(path):
         return cfg
     with open(path, 'rb') as f:
@@ -291,7 +299,8 @@ def load_server_ini(path):
         for k, v in kv.items():
             if k in ('control_port', 'dht_port', 'p2p_port'):
                 cfg[k] = int(v)
-            elif k in ('dht_enable', 'dht_allow_small_traffic'):
+            elif k in ('dht_enable', 'dht_allow_small_traffic', 'crypto_enable',
+                       'crypto_required', 'mux_enable'):
                 cfg[k] = v.lower() in ('1', 'true', 'yes', 'on')
             elif k == 'bind_addr':
                 cfg[k] = v
@@ -299,21 +308,80 @@ def load_server_ini(path):
                 cfg[k] = v
             elif k == 'log_level':
                 cfg[k] = v
+            elif k in ('log_format', 'status_addr'):
+                cfg[k] = v
             elif k in ('host_key', 'dht_bootstrap', 'dev', 'announce_host'):
                 cfg[k] = v
     return cfg
 
 
-def setup_log(level='info', name='okrp'):
+class JsonFormatter(logging.Formatter):
+    """结构化日志：一行一条 JSON，方便 agent 直接解析。"""
+
+    def format(self, record):
+        item = {'ts': int(record.created * 1000),
+                'time': self.formatTime(record, '%Y-%m-%dT%H:%M:%S'),
+                'level': record.levelname.lower(),
+                'logger': record.name,
+                'msg': record.getMessage()}
+        extra = getattr(record, 'ev', None)
+        if isinstance(extra, dict):
+            item.update(extra)
+        return json.dumps(item, ensure_ascii=False, separators=(',', ':'))
+
+
+def setup_log(level='info', name='okrp', fmt='text'):
     lg = logging.getLogger(name)
     lg.setLevel(getattr(logging, level.upper(), logging.INFO))
+    want = JsonFormatter() if str(fmt).lower() == 'json' else None
     if not lg.handlers:
         h = logging.StreamHandler()
-        h.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s',
-                                         '%H:%M:%S'))
+        h.setFormatter(want or logging.Formatter('%(asctime)s %(levelname)s %(message)s',
+                                                 '%H:%M:%S'))
         lg.addHandler(h)
+    elif want is not None and not isinstance(lg.handlers[0].formatter, JsonFormatter):
+        lg.handlers[0].setFormatter(want)
     return lg
 
 
 def now():
     return int(time.time())
+
+
+VERSION = '0.4.0'
+
+
+def state_dir():
+    """状态目录：优先 /run/okrp，不可写就退到 ~/.okrp。"""
+    for d in ('/run/okrp', os.path.expanduser('~/.okrp')):
+        try:
+            if not os.path.isdir(d):
+                os.makedirs(d, 0o700)
+            if os.access(d, os.W_OK):
+                return d
+        except OSError:
+            continue
+    return os.path.expanduser('~/.okrp')
+
+
+def write_state_file(name, data):
+    """原子写状态文件，权限 0600（内含设备名、端口、字节数等运行信息）。"""
+    d = state_dir()
+    tmp = os.path.join(d, '.%s.tmp' % name)
+    try:
+        with open(tmp, 'w') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(d, name))
+        return True
+    except Exception:
+        return False
+
+
+def read_state_file(name):
+    d = state_dir()
+    try:
+        with open(os.path.join(d, name), 'r') as f:
+            return json.load(f)
+    except Exception:
+        return None
