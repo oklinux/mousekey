@@ -13,7 +13,7 @@ import time
 from okrp_common import (fingerprint, load_okr, load_privkey, load_server_ini,
                          parse_openssh_pub, setup_log)
 
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 DEFAULT_KEY = os.path.expanduser('~/.ssh/id_ed25519')
 DEFAULT_SRV = '/etc/okrp/server.ini'
 
@@ -48,6 +48,13 @@ def cmd_srv(args):
             return 2
         dev = cfg.get('dev') or socket.gethostname()
         _th.Thread(target=srv.serve_dht_small, args=(peers, dev), daemon=True).start()
+    if getattr(args, 'reverse_dev', ''):
+        import threading as _th
+        peers = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+        if not peers:
+            print('--reverse-dev 需要 server.ini 里配置 dht_bootstrap', file=sys.stderr)
+            return 2
+        _th.Thread(target=srv.serve_reverse, args=(peers, args.reverse_dev), daemon=True).start()
     srv.serve_forever()
     return 0
 
@@ -87,6 +94,7 @@ def resolve_dht_addr(link, key_path, boot):
 
 def cmd_cli(args):
     from okrp_client import run
+    reverse = getattr(args, 'reverse', 0) or 0
     key = args.key or DEFAULT_KEY
     if not os.path.exists(os.path.expanduser(key)):
         print('找不到本机私钥: %s' % key, file=sys.stderr)
@@ -113,11 +121,11 @@ def cmd_cli(args):
             addr, rec = resolve_dht_addr(link, key, boot)
             print('DHT 解析到 %s:%s（设备 %s）' % (addr[0], addr[1], rec.get('dev')))
         except Exception as e:
-            if not args.dht_small:
+            if not args.dht_small and not reverse:
                 print('DHT 解析失败: %s' % e, file=sys.stderr)
                 return 2
             # 小流量模式完全走 DHT 转发，不需要 TCP 地址；这里只留一个占位
-            print('DHT 未解析到地址（%s），按 --dht-small 直接走 DHT 小流量通道' % e)
+            print('DHT 未解析到地址（%s），按反向/小流量模式继续' % e)
             addr = boot[0]
             rec = {'dev': link.get('dev') or 'srv'}
         confs[0]['link'][1]['addr'] = '%s:%s' % addr
@@ -167,7 +175,44 @@ def cmd_cli(args):
             ep.own_node = True
             return ep
         print('DHT 小流量通道就绪：本机 %s → 目标 %s' % (dev, target))
-    run(confs, addr, key, p2p_port=args.p2p or 0, transport=transport)
+    if reverse:
+        import threading as _th
+        from okrp_dht import DHTNode
+        seed, pub = load_privkey(key)
+        if not boot:
+            boot = _parse_peers(args.bootstrap)
+        if not boot:
+            cfg = load_server_ini(DEFAULT_SRV)
+            boot = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+        if not boot:
+            print('--reverse 需要 --bootstrap 或 server.ini 的 dht_bootstrap', file=sys.stderr)
+            return 2
+        node = DHTNode(pub, seed, bind='::', log=setup_log('warn'))
+        _th.Thread(target=node.serve_forever, daemon=True).start()
+        node.bootstrap(boot)
+        dev = socket.gethostname()
+        target = confs[0]['link'][1].get('dev') or 'srv'
+        host = None
+        for h, p in boot:
+            try:
+                host = node.observe((h, int(p)))[0]
+                break
+            except Exception:
+                continue
+        if not host:
+            host = node._local_host()
+
+        def announce():
+            while True:
+                try:
+                    node.announce_signal(dev, dev, host, reverse, boot)   # 键=本机设备名
+                except Exception:
+                    pass
+                time.sleep(20)
+        node.announce_signal(dev, dev, host, reverse, boot)
+        _th.Thread(target=announce, daemon=True).start()
+        print('反向拨号已通告：设备 %s 地址 %s:%d（供 %s 拨入）' % (dev, host, reverse, target))
+    run(confs, addr, key, p2p_port=args.p2p or 0, transport=transport, reverse=reverse)
     return 0
 
 
@@ -313,6 +358,8 @@ def main(argv=None):
     s.add_argument('--key', help='服务端私钥路径')
     s.add_argument('--p2p-port', type=int, default=0, help='IPv4 打洞监听端口')
     s.add_argument('--dht-small', action='store_true', help='启用 DHT 小流量接收通道')
+    s.add_argument('--reverse-dev', default='', metavar='DEV',
+                   help='反向拨号：从 DHT 取该设备的反向地址并主动拨入')
     s.set_defaults(func=cmd_srv)
 
     c = sub.add_parser('cli', help='加载隧道配置')
@@ -323,6 +370,8 @@ def main(argv=None):
     c.add_argument('--bootstrap', action='append', help='DHT 引导节点 host:port')
     c.add_argument('--p2p', type=int, default=0, help='IPv4 打洞端口（与 srv 的 --p2p-port 一致）')
     c.add_argument('--dht-small', action='store_true', help='用 DHT 小流量通道承载控制帧')
+    c.add_argument('--reverse', type=int, default=0, metavar='PORT',
+                   help='反向拨号：本机监听该端口等 srv 拨入，并把地址通告到 DHT')
     c.set_defaults(func=cmd_cli)
 
     st = sub.add_parser('status', help='查看隧道状态')

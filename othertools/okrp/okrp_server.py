@@ -130,6 +130,81 @@ class Server(object):
                 ep._deliver(payload, seq)   # 按 seq 重排，乱序包先缓存
             time.sleep(0.02)
 
+    # ---- 反向拨号（阶段4）：主动拨客户端，握手后按客户端身份转发
+    def reverse_once(self, host, port):
+        """拨到客户端反向监听端口，完成服务端侧握手后交给 _session。"""
+        conn = socket.create_connection((host, int(port)), 10)
+        try:
+            conn.settimeout(15)
+            ftype, payload = recv_frame(conn)
+            if ftype != T_HELLO:
+                raise ValueError('对端首帧不是 HELLO')
+            hello = jload(payload)
+            pub = base64.b64decode(hello['pub'])
+            nonce = base64.b64decode(hello['nonce'])
+            ts = hello.get('ts', 0)
+            msg = b'okrp-hello' + pub + nonce + str(ts).encode()
+            if not ed25519_verify(pub, msg, base64.b64decode(hello['sig'])):
+                raise ValueError('客户端签名校验失败')
+            snonce = os.urandom(16)
+            sts = int(time.time())
+            sig = ed25519_sign(self.seed, b'okrp-ack' + self.pub + snonce + str(sts).encode())
+            ack = {'v': 1, 'pub': base64.b64encode(self.pub).decode(),
+                   'nonce': base64.b64encode(snonce).decode(), 'ts': sts,
+                   'sig': base64.b64encode(sig).decode(),
+                   'dht_small': bool(self.cfg.get('dht_allow_small_traffic'))}
+            send_frame(conn, T_HELLO_ACK, jdump(ack))
+            conn.settimeout(None)
+            dev = hello.get('dev') or 'reverse'
+            self.log.info('反向拨号已接通 %s:%d 设备=%s 指纹=%s', host, int(port), dev,
+                          fingerprint(pub))
+            self._session(conn, dev)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def serve_reverse(self, peers, fetch_dev, interval=2.0, count=4):
+        """持续从 DHT 取客户端反向地址并拨入，始终维持 count 条在途反向连接。"""
+        from okrp_dht import DHTNode
+        log = self.log
+        node = DHTNode(self.pub, self.seed, bind='::', log=log)
+        node.bootstrap(peers)
+        log.info('反向拨号模式就绪 目标=%s 引导节点=%d 维持=%d', fetch_dev, len(peers), count)
+        slots = {'n': 0}
+        lock = threading.Lock()
+        cooldown = {'until': 0.0}
+
+        def job(host, port):
+            try:
+                self.reverse_once(host, port)
+            except Exception as e:
+                log.warning('反向拨号失败 %s:%s: %s', host, port, e)
+            finally:
+                with lock:
+                    slots['n'] -= 1
+
+        while True:
+            with lock:
+                free = slots['n'] < count
+            if not free or time.time() < cooldown['until']:
+                time.sleep(0.2)
+                continue
+            try:
+                item = node.fetch_signal(fetch_dev)
+            except Exception:
+                item = None
+            if not item:
+                cooldown['until'] = time.time() + interval
+                continue
+            sig_dev, host, port = item
+            log.info('收到反向信令 设备=%s 地址=%s:%d，开始拨号', sig_dev, host, int(port))
+            with lock:
+                slots['n'] += 1
+            threading.Thread(target=job, args=(host, port), daemon=True).start()
+            time.sleep(0.1)
+
     def serve_forever(self):
         socks = self.listen()
         # 每 5 秒回收一次空闲状态

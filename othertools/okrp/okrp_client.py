@@ -3,6 +3,7 @@
 """okrp cli：加载隧道配置，本地监听并转发到远端。"""
 
 import base64
+import collections
 import json
 import os
 import socket
@@ -21,7 +22,7 @@ STATE_DIR = '/run/okrp'
 
 class Tunnel(object):
     def __init__(self, conf, link_name, link, key_seed, key_pub, addr,
-                 log, timeout=20, p2p_port=0, transport=None):
+                 log, timeout=20, p2p_port=0, transport=None, reverse=False):
         self.conf = conf
         self.link_name = link_name
         self.link = link
@@ -40,6 +41,9 @@ class Tunnel(object):
         self.listen_sock = None
         self.state = 'init'
         self.conns = 0
+        self.reverse = bool(reverse)
+        self.pool = collections.deque()
+        self.pool_cond = threading.Condition()
 
     # ---- 建一条到服务端的隧道连接
     def connect_backend(self):
@@ -108,7 +112,12 @@ class Tunnel(object):
         sock = None
         try:
             last = None
-            for attempt in range(3):
+            if self.reverse:
+                sock = self._take_reverse(wait=30)
+                if sock is None:
+                    raise ValueError('30 秒内没有反向连接可用')
+                self.link_type = 'reverse'
+            for attempt in range(0 if self.reverse else 3):
                 try:
                     sock = self.connect_backend()
                     self.open_tunnel(sock, lport)
@@ -122,8 +131,10 @@ class Tunnel(object):
                             pass
                         sock = None
                     time.sleep(1 + attempt)
-            if sock is None:
+            if sock is None and not self.reverse:
                 raise last or ValueError('连接失败')
+            if self.reverse:
+                self.open_tunnel(sock, lport)     # 反向连接已在池里握过手，直接发 OPEN
             self.state = 'connected'
             self.conns += 1
         except Exception as e:
@@ -137,6 +148,10 @@ class Tunnel(object):
                 sock.close()
             return
 
+        self._pump(local, sock)
+
+    # ---- 双泵，正常/反向共用
+    def _pump(self, local, sock):
         dead = threading.Event()
         send_lock = threading.Lock()
 
@@ -183,6 +198,61 @@ class Tunnel(object):
         threading.Thread(target=up, daemon=True).start()
         threading.Thread(target=down, daemon=True).start()
 
+    # ---- 反向拨号：服务端拨进来，握手后入池，本地连接来取
+    def add_reverse(self, sock):
+        """已由服务端主动拨入并完成握手的连接，放进池子等本地连接取用。"""
+        try:
+            sock = self._handshake(sock)
+        except Exception as e:
+            self.log.warning('反向连接握手失败: %s', e)
+            try:
+                sock.close()
+            except Exception:
+                pass
+            return False
+        with self.pool_cond:
+            self.pool.append(sock)
+            self.pool_cond.notify()
+        self.state = 'reverse-ready'
+        return True
+
+    def _take_reverse(self, wait=30):
+        deadline = time.time() + wait
+        with self.pool_cond:
+            while not self.pool:
+                left = deadline - time.time()
+                if left <= 0:
+                    return None
+                self.pool_cond.wait(min(left, 1.0))
+            return self.pool.popleft()
+
+    def listen_reverse(self, port):
+        """监听服务端拨入的反向连接。"""
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind(('::', port))
+        except OSError:
+            if s:
+                s.close()
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', port))
+        s.listen(32)
+        self.listen_sock = s
+        self.state = 'reverse-listen'
+        self.log.info('反向拨号监听 :%d，等待 %s 拨入', port, self.link_name)
+        while True:
+            try:
+                conn, addr = s.accept()
+            except OSError:
+                return
+            conn.settimeout(15)
+            self.log.info('反向连接来自 %s:%d', addr[0], addr[1])
+            threading.Thread(target=self.add_reverse, args=(conn,), daemon=True).start()
+
     def listen_loop(self):
         fam = socket.AF_INET6
         s = socket.socket(fam, socket.SOCK_STREAM)
@@ -211,7 +281,7 @@ class Tunnel(object):
                              args=(local, self.conf['lport']), daemon=True).start()
 
 
-def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None):
+def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, reverse=0):
     log = setup_log('info')
     seed, pub = load_privkey(key_path)
     log.info('本机设备 %s 公钥指纹 %s', socket.gethostname(), fingerprint(pub))
@@ -222,9 +292,13 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None):
             if not p['fport']:
                 continue
             t = Tunnel(p, link_name, link, seed, pub, addr, log, p2p_port=p2p_port,
-                       transport=transport)
+                       transport=transport, reverse=bool(reverse))
             tunnels.append(t)
             threading.Thread(target=t.listen_loop, daemon=True).start()
+            if reverse:
+                # 反向拨号：本地监听照常接用户连接，另起一个反向监听等 srv 拨入
+                threading.Thread(target=t.listen_reverse, args=(reverse,),
+                                 daemon=True).start()
         if not conf['ports']:
             log.warning('%s 没有 [port] 段', conf.get('path'))
     write_state(tunnels)

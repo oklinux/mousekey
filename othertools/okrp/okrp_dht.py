@@ -469,10 +469,18 @@ class DHTNode(object):
     SIGNAL_TTL = 60
 
     def announce_signal(self, target, dev, host, port, peers=None):
-        """把“我在哪”的信令推到 K 个最近节点，供 target 设备回拨。"""
+        """把“我在哪”的信令推到 K 个最近节点，供 target 设备回拨。
+
+        peers 给 [(host, port), ...]（直接指定节点，比如引导节点）；
+        不给则挑路由表里离键最近的 K 个节点。
+        """
         key = record_key('punch:' + target)
+        if peers:
+            targets = [(None, (h, int(p))) for h, p in peers]
+        else:
+            targets = self.table.closest(key, K)
         n = 0
-        for nid, addr in (peers or self.table.closest(key, K)):
+        for nid, addr in targets:
             try:
                 self._rpc(addr, 'sput', {'id': self.id, 'target': target, 'dev': dev,
                                          'host': host, 'port': int(port)}, timeout=2.0)
@@ -483,7 +491,11 @@ class DHTNode(object):
 
     def fetch_signal(self, target, peers=None):
         key = record_key('punch:' + target)
-        for nid, addr in (peers or self.table.closest(key, K)):
+        if peers:
+            targets = [(None, (h, int(p))) for h, p in peers]
+        else:
+            targets = self.table.closest(key, K)
+        for nid, addr in targets:
             try:
                 r = self._rpc(addr, 'sget', {'id': self.id, 'target': target}, timeout=2.0)
                 sig = r.get('signal')
