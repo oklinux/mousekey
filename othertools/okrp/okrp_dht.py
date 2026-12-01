@@ -184,6 +184,11 @@ class DHTNode(object):
         self.table = RoutingTable(self.id)
         self.store = {}
         self.signals = {}
+        self.peers = {}
+        self.inbox = []
+        self.queues = {}
+        self._waiters = {}
+        self._waiters_lock = threading.Lock()
         self._store_lock = threading.Lock()
         self._stop = threading.Event()
         self.socks = self._bind(bind, port)
@@ -214,6 +219,8 @@ class DHTNode(object):
             except OSError as e:
                 errors.append('v6: %s' % e)
         if want_v4:
+            if socks and port == 0:
+                port = socks[0].getsockname()[1]
             h4 = host if (':' not in host and host) else '0.0.0.0'
             try:
                 s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -294,31 +301,47 @@ class DHTNode(object):
         return raw
 
     # ---- RPC 客户端
-    def _rpc(self, addr, method, args, timeout=RPC_TIMEOUT):
+    def _rpc(self, addr, method, args, timeout=RPC_TIMEOUT, sock=None):
         tx = _txid()
         msg = bencode({'t': tx, 'y': 'q', 'q': method,
                        'v': DHT_VERSION, 'a': args})
-        s = socket.socket(socket.AF_INET6 if ':' in str(addr[0]) else socket.AF_INET,
-                          socket.SOCK_DGRAM)
+        own = sock is not None
+        s = sock if own else socket.socket(socket.AF_INET6 if ':' in str(addr[0]) else socket.AF_INET,
+                                          socket.SOCK_DGRAM)
         s.settimeout(timeout)
+        if own:
+            box = []
+            with self._waiters_lock:
+                self._waiters[tx] = box
         try:
             s.sendto(msg, addr)
             deadline = time.time() + timeout
             while time.time() < deadline:
-                data, _ = s.recvfrom(65535)
-                try:
-                    resp = bdict(data)
-                except Exception:
-                    continue
-                if resp.get('t') != tx:
-                    continue
+                if own:
+                    if box:
+                        resp = box[0]
+                    else:
+                        time.sleep(0.005)
+                        continue
+                else:
+                    data, _ = s.recvfrom(65535)
+                    try:
+                        resp = bdict(data)
+                    except Exception:
+                        continue
+                    if resp.get('t') != tx:
+                        continue
                 ry = resp.get('y')
                 ry = ry.decode() if isinstance(ry, bytes) else ry
                 if ry != 'r':
                     raise ValueError(resp.get('e') and 'DHT 错误: %r' % resp.get('e'))
                 return resp.get('r', {})
         finally:
-            s.close()
+            if own:
+                with self._waiters_lock:
+                    self._waiters.pop(tx, None)
+            else:
+                s.close()
         raise socket.timeout('RPC 超时: %s' % method)
 
     def ping(self, addr):
@@ -361,6 +384,13 @@ class DHTNode(object):
             return
         y = msg.get('y')
         y = y.decode() if isinstance(y, bytes) else y
+        if y == 'r' or y == 'e':
+            tx = msg.get('t')
+            with self._waiters_lock:
+                w = self._waiters.pop(tx, None)
+            if w is not None:
+                w.append(msg)
+            return
         if y != 'q':
             return
         tx = msg.get('t')
@@ -382,10 +412,21 @@ class DHTNode(object):
                 rep['nodes'] = [[n[0], str(n[1][0]).encode(), int(n[1][1])]
                                 for n in self.table.closest(target, K)]
             elif q == 'sget':
-                rep['signal'] = self.signal_get(a.get('dev'))
+                rep['signal'] = self.signal_get(a.get('target'))
             elif q == 'sput':
-                ok = self.signal_put(a.get('dev'), a.get('host'), int(a.get('port') or 0))
+                ok = self.signal_put(a.get('target'), a.get('dev'),
+                                     a.get('host'), int(a.get('port') or 0))
                 rep['ok'] = 1 if ok else 0
+            elif q == 'attach':
+                ok = self.attach_peer(a.get('dev'), a.get('host'), int(a.get('port') or 0))
+                rep['ok'] = 1 if ok else 0
+            elif q == 'xfer':
+                ok = self.forward(a.get('dev'), a.get('to'), a.get('payload'),
+                                  int(a.get('seq') or 0))
+                rep['ok'] = 1 if ok else 0
+            elif q == 'xferin':
+                rep['ok'] = 1 if self.push_inbox(a.get('dev'), a.get('payload'),
+                                                 int(a.get('seq') or 0)) else 0
             elif q == 'get':
                 key = a.get('key')
                 raw = self.store_get(key) if key else None
@@ -427,54 +468,138 @@ class DHTNode(object):
     # ---- 打洞信令（短 TTL，不做签名：只用于引导两端同时发起 TCP，连接本身仍靠握手验签）
     SIGNAL_TTL = 60
 
-    def announce_signal(self, dev, host, port, peers=None):
-        """把打洞信令推到 K 个最近节点。"""
-        key = record_key('punch:' + dev)
+    def announce_signal(self, target, dev, host, port, peers=None):
+        """把“我在哪”的信令推到 K 个最近节点，供 target 设备回拨。"""
+        key = record_key('punch:' + target)
         n = 0
         for nid, addr in (peers or self.table.closest(key, K)):
             try:
-                self._rpc(addr, 'sput', {'id': self.id, 'dev': dev,
+                self._rpc(addr, 'sput', {'id': self.id, 'target': target, 'dev': dev,
                                          'host': host, 'port': int(port)}, timeout=2.0)
                 n += 1
             except Exception:
                 continue
         return n
 
-    def fetch_signal(self, dev, peers=None):
-        key = record_key('punch:' + dev)
+    def fetch_signal(self, target, peers=None):
+        key = record_key('punch:' + target)
         for nid, addr in (peers or self.table.closest(key, K)):
             try:
-                r = self._rpc(addr, 'sget', {'id': self.id, 'dev': dev}, timeout=2.0)
+                r = self._rpc(addr, 'sget', {'id': self.id, 'target': target}, timeout=2.0)
                 sig = r.get('signal')
                 if sig:
-                    return (sig[1].decode() if isinstance(sig[1], bytes) else sig[1],
+                    return (sig[0].decode() if isinstance(sig[0], bytes) else sig[0],
+                            sig[1].decode() if isinstance(sig[1], bytes) else sig[1],
                             int(sig[2]))
             except Exception:
                 continue
         return None
 
-    def signal_put(self, dev, host, port):
-        if not dev or not host or not port:
+    def signal_put(self, target, dev, host, port):
+        if not target or not dev or not host or not port:
             return False
-        if isinstance(dev, bytes):
-            dev = dev.decode()
-        if isinstance(host, bytes):
-            host = host.decode()
+        target = target.decode() if isinstance(target, bytes) else target
+        dev = dev.decode() if isinstance(dev, bytes) else dev
+        host = host.decode() if isinstance(host, bytes) else host
         with self._store_lock:
-            self.signals[dev] = (host, int(port), int(time.time()))
+            self.signals[target] = (dev, host, int(port), int(time.time()))
         return True
 
-    def signal_get(self, dev):
-        if isinstance(dev, bytes):
-            dev = dev.decode()
+    def signal_get(self, target):
+        target = target.decode() if isinstance(target, bytes) else target
         with self._store_lock:
-            item = self.signals.get(dev)
+            item = self.signals.get(target)
         if not item:
             return None
-        host, port, ts = item
+        dev, host, port, ts = item
         if time.time() - ts > self.SIGNAL_TTL:
             return None
         return [dev.encode(), str(host).encode(), int(port), int(ts)]
+
+    # ---- 小流量：attach 登记可达地址，xfer 转发分片（带长度/速率/空闲限制由发送侧控制）
+    PEER_TTL = 120
+    INBOX_MAX = 256
+
+    def attach_peer(self, dev, host, port):
+        if not dev or not host or not port:
+            return False
+        dev = dev.decode() if isinstance(dev, bytes) else dev
+        host = host.decode() if isinstance(host, bytes) else host
+        with self._store_lock:
+            self.peers[dev] = (host, int(port), int(time.time()))
+        return True
+
+    def forward(self, src, to, payload, seq):
+        if not to or not payload:
+            return False
+        src = src.decode() if isinstance(src, bytes) else src
+        to = to.decode() if isinstance(to, bytes) else to
+        with self._store_lock:
+            item = self.peers.get(to)
+        if not item:
+            return False
+        host, port, ts = item
+        if time.time() - ts > self.PEER_TTL:
+            return False
+        msg_txid = _txid()
+        msg = bencode({'t': msg_txid, 'y': 'q', 'q': 'xferin', 'v': DHT_VERSION,
+                       'a': {'id': self.id, 'dev': src, 'payload': payload, 'seq': seq}})
+        try:
+            info = socket.getaddrinfo(host, int(port), 0, socket.SOCK_DGRAM)[0]
+        except OSError:
+            return False
+        # 必须走节点自己的 socket（源端口 = 通告端口，对端才认），
+        # 应答由 serve_forever 线程按事务 id 派发，不能用临时 socket 抢收。
+        tx = msg_txid
+        sk = self._sock_for((host, port))
+        box = []
+        with self._waiters_lock:
+            self._waiters[tx] = box
+        try:
+            sk.sendto(msg, info[4])
+            deadline = time.time() + 1.5
+            while time.time() < deadline:
+                if box:
+                    resp = box[0]
+                    ry = resp.get('y')
+                    ry = ry.decode() if isinstance(ry, bytes) else ry
+                    return ry == 'r' and bool(resp.get('r', {}).get('ok'))
+                time.sleep(0.005)
+            return False
+        except OSError:
+            return False
+        finally:
+            with self._waiters_lock:
+                self._waiters.pop(tx, None)
+
+    def subscribe(self, dev):
+        """为某个对端设备开一个独立收件队列，避免多会话互相抢包。"""
+        with self._store_lock:
+            return self.queues.setdefault(dev, [])
+
+    def unsubscribe(self, dev):
+        with self._store_lock:
+            self.queues.pop(dev, None)
+
+    def push_inbox(self, dev, payload, seq):
+        dev = dev.decode() if isinstance(dev, bytes) else dev
+        with self._store_lock:
+            q = self.queues.get(dev)
+            if q is not None:
+                if len(q) >= self.INBOX_MAX:
+                    return False
+                q.append((dev, payload, seq))
+                return True
+            if len(self.inbox) >= self.INBOX_MAX:
+                return False
+            self.inbox.append((dev, payload, seq))
+            return True
+
+    def take_inbox(self):
+        with self._store_lock:
+            items = self.inbox[:]
+            del self.inbox[:]
+        return items
 
     # ---- 迭代查找
     def _walk(self, target, want='get', key=None, per_round=6):
@@ -503,7 +628,18 @@ class DHTNode(object):
         return {'values': values, 'nodes': self.table.closest(target, K)}
 
     def observe(self, addr):
-        r = self._rpc(addr, 'observe', {'id': self.id}, timeout=2.0)
+        # 必须用节点自己的 socket 发，才能让对端看到真实通告端口
+        r = self._rpc(addr, 'observe', {'id': self.id}, timeout=2.0, sock=self._sock_for(addr))
+        return self._observe_result(r)
+
+    def _sock_for(self, addr):
+        want6 = ':' in str(addr[0])
+        for s in self.socks:
+            if (s.family == socket.AF_INET6) == want6:
+                return s
+        return self.socks[0]
+
+    def _observe_result(self, r):
         seen = r.get('seen')
         if not seen:
             raise ValueError('节点没有返回观察地址')

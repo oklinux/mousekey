@@ -21,7 +21,7 @@ STATE_DIR = '/run/okrp'
 
 class Tunnel(object):
     def __init__(self, conf, link_name, link, key_seed, key_pub, addr,
-                 log, timeout=20, p2p_port=0):
+                 log, timeout=20, p2p_port=0, transport=None):
         self.conf = conf
         self.link_name = link_name
         self.link = link
@@ -35,6 +35,7 @@ class Tunnel(object):
             from okrp_common import parse_openssh_pub
             self.expect_fp = fingerprint(parse_openssh_pub(link['sshkey'])[1])
         self.p2p_port = p2p_port
+        self.transport = transport
         self.link_type = 'tcp'
         self.listen_sock = None
         self.state = 'init'
@@ -43,6 +44,11 @@ class Tunnel(object):
     # ---- 建一条到服务端的隧道连接
     def connect_backend(self):
         host, port = self.addr
+        if self.transport is not None:
+            self.link_type = 'dht-small'
+            sock = self.transport() if callable(self.transport) else self.transport
+            sock.settimeout(self.timeout)
+            return self._handshake(sock)
         if self.p2p_port:
             from okrp_p2p import punch_connect
             try:
@@ -54,6 +60,9 @@ class Tunnel(object):
         else:
             sock = socket.create_connection((host, port), self.timeout)
         sock.settimeout(self.timeout)
+        return self._handshake(sock)
+
+    def _handshake(self, sock):
         nonce = os.urandom(16)
         ts = int(time.time())
         msg = b'okrp-hello' + self.pub + nonce + str(ts).encode()
@@ -202,7 +211,7 @@ class Tunnel(object):
                              args=(local, self.conf['lport']), daemon=True).start()
 
 
-def run(confs, addr, key_path, threads_each=0, p2p_port=0):
+def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None):
     log = setup_log('info')
     seed, pub = load_privkey(key_path)
     log.info('本机设备 %s 公钥指纹 %s', socket.gethostname(), fingerprint(pub))
@@ -212,7 +221,8 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0):
         for p in conf['ports']:
             if not p['fport']:
                 continue
-            t = Tunnel(p, link_name, link, seed, pub, addr, log, p2p_port=p2p_port)
+            t = Tunnel(p, link_name, link, seed, pub, addr, log, p2p_port=p2p_port,
+                       transport=transport)
             tunnels.append(t)
             threading.Thread(target=t.listen_loop, daemon=True).start()
         if not conf['ports']:

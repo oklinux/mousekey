@@ -82,6 +82,60 @@ class Server(object):
         threading.Thread(target=loop, daemon=True).start()
         return s
 
+    def serve_dht_small(self, peers, dev, log=None):
+        """DHT 小流量通道：接收经 DHT 节点转发的控制帧，虚拟成一条连接后交给 _handle。"""
+        from okrp_dht import DHTNode
+        from okrp_small import SmallEndpoint
+        log = log or self.log
+        node = DHTNode(self.pub, self.seed, bind='::', log=log)
+        threading.Thread(target=node.serve_forever, daemon=True).start()
+        node.bootstrap(peers)
+        host = self.cfg.get('announce_host') or ''
+        if not host:
+            try:
+                host = socket.gethostbyname(socket.gethostname())
+            except Exception:
+                host = ''
+        port = node.addr[1]
+
+        def heartbeat():
+            while True:
+                time.sleep(20)
+                for h, p in peers:
+                    try:
+                        node._rpc((h, int(p)), 'attach',
+                                  {'id': node.id, 'dev': dev, 'host': host, 'port': port},
+                                  timeout=2.0)
+                    except Exception:
+                        continue
+        for h, p in peers:
+            try:
+                node._rpc((h, int(p)), 'attach',
+                          {'id': node.id, 'dev': dev, 'host': host, 'port': port}, timeout=2.0)
+            except Exception:
+                pass
+        threading.Thread(target=heartbeat, daemon=True).start()
+        active = {}
+        log.info('DHT 小流量通道就绪 设备=%s 端口=%d 节点=%d', dev, port, len(node.table))
+        while True:
+            items = node.take_inbox()
+            for cdev, payload, seq in items:
+                ep = active.get(cdev)
+                if ep is None:
+                    ep = SmallEndpoint(node, peers, dev, cdev, log=log)
+                    ep.buf.extend(payload or b'')
+                    ep.last_rx = time.time()
+                    active[cdev] = ep
+                    log.info('DHT 小流量会话接入 设备=%s', cdev)
+                    threading.Thread(target=self._handle, args=(ep, (cdev, 0)),
+                                     daemon=True).start()
+                else:
+                    with ep.lock:
+                        if len(ep.buf) < 4 * 1024 * 1024:
+                            ep.buf.extend(payload or b'')
+                    ep.last_rx = time.time()
+            time.sleep(0.02)
+
     def serve_forever(self):
         socks = self.listen()
         # 每 5 秒回收一次空闲状态

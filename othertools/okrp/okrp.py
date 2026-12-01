@@ -13,7 +13,7 @@ import time
 from okrp_common import (fingerprint, load_okr, load_privkey, load_server_ini,
                          parse_openssh_pub, setup_log)
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 DEFAULT_KEY = os.path.expanduser('~/.ssh/id_ed25519')
 DEFAULT_SRV = '/etc/okrp/server.ini'
 
@@ -40,6 +40,14 @@ def cmd_srv(args):
     p2p = getattr(args, 'p2p_port', 0) or int(cfg.get('p2p_port', 0) or 0)
     if p2p:
         srv.p2p_listen(p2p)
+    if getattr(args, 'dht_small', False):
+        import threading as _th
+        peers = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+        if not peers:
+            print('--dht-small 需要 server.ini 里配置 dht_bootstrap', file=sys.stderr)
+            return 2
+        dev = cfg.get('dev') or socket.gethostname()
+        _th.Thread(target=srv.serve_dht_small, args=(peers, dev), daemon=True).start()
     srv.serve_forever()
     return 0
 
@@ -84,6 +92,7 @@ def cmd_cli(args):
         print('找不到本机私钥: %s' % key, file=sys.stderr)
         return 2
     confs = [c for _, c in gather_confs(args)]
+    boot = []
     addr = parse_addr(args.addr)
     if not addr:
         link = confs[0]['link'][1]
@@ -102,12 +111,63 @@ def cmd_cli(args):
             return 2
         try:
             addr, rec = resolve_dht_addr(link, key, boot)
+            print('DHT 解析到 %s:%s（设备 %s）' % (addr[0], addr[1], rec.get('dev')))
         except Exception as e:
-            print('DHT 解析失败: %s' % e, file=sys.stderr)
-            return 2
-        print('DHT 解析到 %s:%s（设备 %s）' % (addr[0], addr[1], rec.get('dev')))
+            if not args.dht_small:
+                print('DHT 解析失败: %s' % e, file=sys.stderr)
+                return 2
+            # 小流量模式完全走 DHT 转发，不需要 TCP 地址；这里只留一个占位
+            print('DHT 未解析到地址（%s），按 --dht-small 直接走 DHT 小流量通道' % e)
+            addr = boot[0]
+            rec = {'dev': link.get('dev') or 'srv'}
         confs[0]['link'][1]['addr'] = '%s:%s' % addr
-    run(confs, addr, key, p2p_port=args.p2p or 0)
+    transport = None
+    if args.dht_small:
+        import threading as _th
+        from okrp_dht import DHTNode
+        from okrp_small import SmallEndpoint
+        seed, pub = load_privkey(key)
+        node = DHTNode(pub, seed, bind='::', log=setup_log('warn'))
+        _th.Thread(target=node.serve_forever, daemon=True).start()
+        if not boot:
+            boot = _parse_peers(args.bootstrap)
+        if not boot:
+            cfg = load_server_ini(DEFAULT_SRV)
+            boot = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+        if not boot:
+            print('DHT 小流量需要 --bootstrap 或 server.ini 的 dht_bootstrap', file=sys.stderr)
+            return 2
+        node.bootstrap(boot)
+        dev = socket.gethostname()
+        target = confs[0]['link'][1].get('dev') or 'srv'
+        external = None
+        for h, p in boot:
+            try:
+                external = node.observe((h, int(p)))
+                break
+            except Exception:
+                continue
+        if external:
+            node.announce_signal(target, dev, external[0], external[1], boot)
+        def transport():
+            import threading as _t, time as _time
+            from okrp_dht import DHTNode as _Node
+            d2 = '%s-%s' % (dev, os.urandom(2).hex())
+            ext = external
+            n2 = _Node(pub, seed, bind='::', log=setup_log('warn'))
+            _t.Thread(target=n2.serve_forever, daemon=True).start()
+            n2.bootstrap(boot)
+            try:
+                ext = n2.observe(boot[0])
+            except Exception:
+                pass
+            _time.sleep(0.05)
+            ep = SmallEndpoint(n2, boot, d2, target, log=setup_log('info'),
+                               advertise=ext)
+            ep.own_node = True
+            return ep
+        print('DHT 小流量通道就绪：本机 %s → 目标 %s' % (dev, target))
+    run(confs, addr, key, p2p_port=args.p2p or 0, transport=transport)
     return 0
 
 
@@ -252,6 +312,7 @@ def main(argv=None):
     s.add_argument('-c', '--conf', default=DEFAULT_SRV)
     s.add_argument('--key', help='服务端私钥路径')
     s.add_argument('--p2p-port', type=int, default=0, help='IPv4 打洞监听端口')
+    s.add_argument('--dht-small', action='store_true', help='启用 DHT 小流量接收通道')
     s.set_defaults(func=cmd_srv)
 
     c = sub.add_parser('cli', help='加载隧道配置')
@@ -261,6 +322,7 @@ def main(argv=None):
     c.add_argument('--key', help='本机私钥路径')
     c.add_argument('--bootstrap', action='append', help='DHT 引导节点 host:port')
     c.add_argument('--p2p', type=int, default=0, help='IPv4 打洞端口（与 srv 的 --p2p-port 一致）')
+    c.add_argument('--dht-small', action='store_true', help='用 DHT 小流量通道承载控制帧')
     c.set_defaults(func=cmd_cli)
 
     st = sub.add_parser('status', help='查看隧道状态')

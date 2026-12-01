@@ -282,7 +282,7 @@ def load_server_ini(path):
     cfg = {'log_level': 'info', 'bind_addr': '::,0.0.0.0',
            'control_port': 7000, 'ip_whitelist': '',
            'dht_enable': True, 'dht_allow_small_traffic': True,
-           'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'host_key': ''}
+           'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'dev': '', 'announce_host': '', 'host_key': ''}
     if not os.path.exists(path):
         return cfg
     with open(path, 'rb') as f:
@@ -299,7 +299,7 @@ def load_server_ini(path):
                 cfg[k] = v
             elif k == 'log_level':
                 cfg[k] = v
-            elif k in ('host_key', 'dht_bootstrap'):
+            elif k in ('host_key', 'dht_bootstrap', 'dev', 'announce_host'):
                 cfg[k] = v
     return cfg
 
