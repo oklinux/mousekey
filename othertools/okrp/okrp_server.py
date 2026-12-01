@@ -5,6 +5,7 @@
 import base64
 import os
 import signal
+import select
 import socket
 import struct
 import threading
@@ -65,33 +66,59 @@ class Server(object):
         return socks
 
     def p2p_listen(self, port):
-        """打洞接入监听：与客户端“同时打开”配合，接受对方主动连上来的连接。"""
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        """打洞接入监听：支持单个端口或区间（"7710" / "7710-7725"）。
+
+        同时打开的场景下对方会绑定同端口反向连，所以监听端口必须和对方
+        协商的端口集合一致；这里把整段都监听起来。
+        """
         try:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        except OSError:
-            pass
-        try:
-            s.bind(('0.0.0.0', port))
-            s.listen(16)
-        except OSError as e:
-            self.log.warning('P2P 端口 %d 绑定失败: %s', port, e)
-            s.close()
+            from okrp_punch import parse_ports
+            ports = parse_ports(port)
+        except Exception:
+            ports = [int(port)] if port else []
+        if not ports:
+            self.log.warning('P2P 端口 %r 无法解析', port)
             return None
-        self.log.info('P2P 打洞监听 0.0.0.0:%d', port)
+        socks = []
+        for p in ports:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass
+            try:
+                s.bind(('0.0.0.0', p))
+                s.listen(16)
+                s.setblocking(False)
+            except OSError as e:
+                self.log.warning('P2P 端口 %d 绑定失败: %s', p, e)
+                s.close()
+                continue
+            socks.append(s)
+        if not socks:
+            return None
+        self.log.info('P2P 打洞监听 0.0.0.0:%s（%d 个端口）',
+                      '%d-%d' % (ports[0], ports[-1]) if len(ports) > 1 else str(ports[0]),
+                      len(socks))
 
         def loop():
             while True:
                 try:
-                    conn, addr = s.accept()
-                except OSError:
+                    ready, _, _ = select.select(socks, [], [], 1.0)
+                except (OSError, ValueError):
                     break
-                self.log.info('P2P 接入 %s:%d', addr[0], addr[1])
-                threading.Thread(target=self._handle, args=(conn, addr),
-                                 daemon=True).start()
+                for s in ready:
+                    try:
+                        conn, addr = s.accept()
+                    except OSError:
+                        continue
+                    self.log.debug('P2P 接入 %s:%d', addr[0], addr[1])
+                    threading.Thread(target=self._handle, args=(conn, addr),
+                                     daemon=True).start()
         threading.Thread(target=loop, daemon=True).start()
-        return s
+        self.p2p_socks = socks
+        return socks
 
     def serve_dht_small(self, peers, dev, log=None):
         """DHT 小流量通道：接收经 DHT 节点转发的控制帧，虚拟成一条连接后交给 _handle。"""
@@ -345,8 +372,14 @@ class Server(object):
 
     def _do_handshake(self, conn, addr=None):
         """服务端侧握手：验签 + 协商加密，返回 (Link, hello 字典)。失败抛异常。"""
-        conn.settimeout(None)
-        ftype, payload = recv_frame(conn)
+        # 第一帧最多等 10 秒：端口探测会连上来又不说话，不能让它把线程挂死
+        conn.settimeout(10)
+        try:
+            ftype, payload = recv_frame(conn)
+        finally:
+            conn.settimeout(None)
+        if ftype is None:
+            raise ConnectionError('对端未握手就断开')
         if ftype != T_HELLO:
             raise ValueError('首帧不是 HELLO')
         hello = jload(payload)
@@ -390,7 +423,7 @@ class Server(object):
         return Link(conn, cipher), hello
 
     def _handle(self, conn, addr):
-        self.log.info('接入 %s:%d', addr[0], addr[1])
+        self.log.debug('接入 %s:%d', addr[0], addr[1])
         try:
             link, hello = self._do_handshake(conn, addr)
             with self.lock:
@@ -402,6 +435,9 @@ class Server(object):
                           1 if link.encrypted else 0,
                           1 if hello.get('v', 1) >= 2 else 0)
             self._session(link, hello.get('dev', ''))
+        except (ConnectionError, socket.timeout) as e:
+            # 端口探测会连上来立刻断开，这类不算错误
+            self.log.debug('探测连接 %s:%d: %s', addr[0], addr[1], e)
         except Exception as e:
             self.log.warning('连接 %s 出错: %s', addr[0], e)
         finally:

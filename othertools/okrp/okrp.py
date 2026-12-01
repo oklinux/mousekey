@@ -39,8 +39,8 @@ def cmd_srv(args):
     setup_log(cfg.get('log_level', 'info'),
               fmt=cfg.get('log_format', 'text')).info('okrp srv %s 启动', VERSION)
     srv = Server(cfg, key, conf_path=args.conf)
-    p2p = getattr(args, 'p2p_port', 0) or int(cfg.get('p2p_port', 0) or 0)
-    if p2p:
+    p2p = getattr(args, 'p2p_port', 0) or str(cfg.get('p2p_port', 0) or '')
+    if p2p and str(p2p) != '0':
         srv.p2p_listen(p2p)
     if getattr(args, 'dht_small', False):
         import threading as _th
@@ -214,7 +214,7 @@ def cmd_cli(args):
         node.announce_signal(dev, dev, host, reverse, boot)
         _th.Thread(target=announce, daemon=True).start()
         print('反向拨号已通告：设备 %s 地址 %s:%d（供 %s 拨入）' % (dev, host, reverse, target))
-    run(confs, addr, key, p2p_port=args.p2p or 0, transport=transport, reverse=reverse)
+    run(confs, addr, key, p2p_port=args.p2p or '', transport=transport, reverse=reverse)
     return 0
 
 
@@ -393,7 +393,8 @@ def main(argv=None):
     s = sub.add_parser('srv', help='启动服务端')
     s.add_argument('-c', '--conf', default=DEFAULT_SRV)
     s.add_argument('--key', help='服务端私钥路径')
-    s.add_argument('--p2p-port', type=int, default=0, help='IPv4 打洞监听端口')
+    s.add_argument('--p2p-port', default='',
+                   help='IPv4 打洞监听端口，支持 "7710" 或区间 "7710-7725"')
     s.add_argument('--dht-small', action='store_true', help='启用 DHT 小流量接收通道')
     s.add_argument('--reverse-dev', default='', metavar='DEV',
                    help='反向拨号：从 DHT 取该设备的反向地址并主动拨入')
@@ -405,7 +406,8 @@ def main(argv=None):
     c.add_argument('--addr', help='服务端地址 host:port，覆盖配置')
     c.add_argument('--key', help='本机私钥路径')
     c.add_argument('--bootstrap', action='append', help='DHT 引导节点 host:port')
-    c.add_argument('--p2p', type=int, default=0, help='IPv4 打洞端口（与 srv 的 --p2p-port 一致）')
+    c.add_argument('--p2p', default='',
+                   help='IPv4 打洞端口，与服务端 --p2p-port 一致，支持区间')
     c.add_argument('--dht-small', action='store_true', help='用 DHT 小流量通道承载控制帧')
     c.add_argument('--reverse', type=int, default=0, metavar='PORT',
                    help='反向拨号：本机监听该端口等 srv 拨入，并把地址通告到 DHT')

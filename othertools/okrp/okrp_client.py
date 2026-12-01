@@ -174,6 +174,11 @@ class Tunnel(object):
             from okrp_common import parse_openssh_pub
             self.expect_fp = fingerprint(parse_openssh_pub(link['sshkey'])[1])
         self.p2p_port = p2p_port
+        try:
+            from okrp_punch import parse_ports
+            self.p2p_ports = parse_ports(p2p_port) if p2p_port else []
+        except Exception:
+            self.p2p_ports = [int(p2p_port)] if p2p_port else []
         self.transport = transport
         self.link_type = 'tcp'
         self.listen_sock = None
@@ -202,14 +207,12 @@ class Tunnel(object):
             sock = self.transport() if callable(self.transport) else self.transport
             sock.settimeout(self.timeout)
             return self._handshake(sock)
-        if self.p2p_port:
-            from okrp_p2p import punch_connect
-            try:
-                sock = socket.create_connection((host, self.p2p_port), 3)
-                self.link_type = 'ipv4-direct'
-            except OSError:
-                sock = punch_connect(self.p2p_port, host, timeout=self.timeout)
-                self.link_type = 'ipv4-p2p'
+        self.log.debug('connect_backend p2p_ports=%r transport=%r', self.p2p_ports, self.transport)
+        if self.p2p_ports:
+            from okrp_punch import connect as p2p_connect
+            sock, kind = p2p_connect(host, self.p2p_ports, timeout=self.timeout,
+                                     log=self.log, memo_key='%s:%s' % (self.addr[0], self.link_name))
+            self.link_type = kind
         else:
             sock = socket.create_connection((host, port), self.timeout)
         sock.settimeout(self.timeout)
