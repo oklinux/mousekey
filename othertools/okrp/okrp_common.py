@@ -280,6 +280,7 @@ def load_okr(path):
                 'mux': kv.get('mux', '1'),
                 'gnb_nets': kv.get('gnb_nets', ''),
                 'mac': kv.get('mac', '1'),
+                'tcp_relay': kv.get('tcp_relay', ''),
             }
     if not links:
         raise ValueError('%s 缺少 [link] 段' % path)
@@ -291,7 +292,7 @@ def load_server_ini(path):
            'control_port': 7000, 'ip_whitelist': '',
            'dht_enable': True, 'dht_allow_small_traffic': True,
            'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'dev': '', 'announce_host': '',
-           'host_key': '', 'gnb_nets': '', 'allow_mac': '',
+           'host_key': '', 'gnb_nets': '', 'allow_mac': '', 'tcp_relay': '',
            'crypto_enable': True, 'crypto_required': False,
            'log_format': 'text', 'status_addr': '', 'mux_enable': True}
     if not os.path.exists(path):
@@ -314,7 +315,7 @@ def load_server_ini(path):
             elif k in ('log_format', 'status_addr'):
                 cfg[k] = v
             elif k in ('host_key', 'dht_bootstrap', 'dev', 'announce_host',
-                       'gnb_nets', 'allow_mac'):
+                       'gnb_nets', 'allow_mac', 'tcp_relay'):
                 cfg[k] = v
     return cfg
 
@@ -352,7 +353,7 @@ def now():
     return int(time.time())
 
 
-VERSION = '0.4.1'
+VERSION = '0.4.2'
 
 
 def state_dir():

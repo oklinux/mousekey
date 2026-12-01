@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""okrp TCP 映射发现与同时打开（阶段 5.6）。
+
+为什么要单独一个模块：DHT 的 observe 拿到的是 **UDP** 映射地址，而 NAT 对
+TCP 和 UDP 是两套独立的映射表，UDP 的公网端口不能拿来当 TCP 打洞的目标。
+所以 TCP 打洞必须有一条 TCP 的映射发现通路——把包打到一台公网机器上，
+让它告诉我们它在 TCP 层看到的源地址。
+
+三个能力：
+
+1. serve_relay(port)   公网机器上跑，收到连接就回 MY <ip> <port> 并保持连接
+2. discover(...)       本机侧，连 relay 拿自己的 TCP 映射，连接要一直持有，
+                       否则 NAT 映射表项会过期
+3. punch(...)          同时 listen + connect 对方映射，实现 TCP 同时打开
+"""
+
+import select
+import socket
+import threading
+import time
+
+CONNECT_TIMEOUT = 6.0
+HOLE_TIMEOUT = 8.0
+
+INPROGRESS = set([115, 11, 36, 150])   # EINPROGRESS / EWOULDBLOCK / EAGAIN
+
+
+def _reuse(s):
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    except (OSError, AttributeError):
+        pass
+
+
+def _reuse_addr(s):
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
+def readline(sock, timeout=10.0):
+    sock.settimeout(timeout)
+    buf = b''
+    while b'\n' not in buf:
+        data = sock.recv(256)
+        if not data:
+            return None
+        buf += data
+    return buf.split(b'\n', 1)[0].decode('utf-8', 'replace').strip()
+
+
+def sendline(sock, text):
+    sock.sendall((text + '\n').encode())
+
+
+# ------------------------------------------------------------------ relay
+def _relay_conn(conn, addr, log):
+    try:
+        conn.settimeout(300.0)
+        sendline(conn, 'MY %s %d' % (addr[0], addr[1]))
+        if log:
+            log('TCP relay 接入 %s:%d' % (addr[0], addr[1]))
+        # 保持连接：这条连接活着，NAT 上的映射就一直有效。
+        # 只读不处理，读到 EOF 就收工。
+        while True:
+            try:
+                data = conn.recv(256)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            if not data:
+                return
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def serve_relay(port, log=None, host='0.0.0.0'):
+    """公网侧：告诉每个接入者它在这里被看到的 TCP 地址，并保持连接。"""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _reuse_addr(srv)
+    srv.bind((host, int(port)))
+    srv.listen(64)
+    if log:
+        log('TCP relay 监听 %s:%d' % (host, int(port)))
+
+    def loop():
+        while True:
+            try:
+                conn, addr = srv.accept()
+            except OSError:
+                return
+            threading.Thread(target=_relay_conn, args=(conn, addr, log),
+                             daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    return srv
+
+
+# ------------------------------------------------------------------ 发现
+def discover(relay_host, relay_port, lport=0, timeout=CONNECT_TIMEOUT):
+    """连 relay，返回 (保持连接的 sock, (公网 ip, 公网 port))。
+
+    lport 指定时会绑定该本地端口——打洞要求"发现映射的端口"和"发起连接的
+    端口"是同一个，所以这里必须是固定端口。
+    """
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _reuse(s)
+    if lport:
+        s.bind(('0.0.0.0', int(lport)))
+    s.settimeout(timeout)
+    s.connect((relay_host, int(relay_port)))
+    sendline(s, 'HELLO okrp')
+    line = readline(s, timeout)
+    if not line or not line.startswith('MY '):
+        try:
+            s.close()
+        except OSError:
+            pass
+        raise ValueError('TCP relay 没有返回映射: %r' % (line,))
+    parts = line.split()
+    s.settimeout(None)
+    return s, (parts[1], int(parts[2]))
+
+
+# ------------------------------------------------------------------ 打洞
+def _established(s):
+    try:
+        err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    except OSError:
+        return False
+    if err != 0:
+        return False
+    try:
+        s.getpeername()
+    except OSError:
+        return False
+    return True
+
+
+def _self_connect(s, port):
+    try:
+        local = s.getsockname()
+        peer = s.getpeername()
+    except OSError:
+        return False
+    return local[1] == peer[1] and local[0] == peer[0]
+
+
+def punch(host, port, lport, timeout=HOLE_TIMEOUT, log=None):
+    """同时 listen 与 connect，返回建立好的 socket。
+
+    两端都这么做时，出向 SYN 与入向 SYN 在 NAT 上交叉；谁先到谁的后到都
+    能成，所以这里两种成功路径都接：accept 到的、connect 转 ESTABLISHED 的。
+    """
+    lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _reuse(lst)
+    lst_ok = True
+    try:
+        lst.bind(('0.0.0.0', int(lport)))
+        lst.listen(4)
+        lst.setblocking(False)
+    except OSError as e:
+        if log:
+            log('同时打开：listen 绑定 %s 失败: %s' % (lport, e))
+        lst_ok = False
+
+    dial = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    _reuse(dial)
+    try:
+        dial.bind(('0.0.0.0', int(lport)))
+        dial.setblocking(False)
+        rc = dial.connect_ex((host, int(port)))
+    except OSError as e:
+        if log:
+            log('同时打开：出向绑定 %s 失败: %s' % (lport, e))
+        rc = -1
+
+    deadline = time.time() + timeout
+    got = None
+    while time.time() < deadline:
+        if lst_ok:
+            try:
+                conn, addr = lst.accept()
+                got = conn
+                if log:
+                    log('同时打开：入向 SYN 到达（%s:%d）' % (addr[0], addr[1]))
+                break
+            except (BlockingIOError, socket.timeout):
+                pass
+            except OSError:
+                lst_ok = False
+        if rc in INPROGRESS or rc == 0:
+            if _established(dial):
+                if _self_connect(dial, lport):
+                    if log:
+                        log('同时打开：拿到自连（%s:%d），丢弃' % (host, port))
+                    rc = -1
+                else:
+                    got = dial
+                    if log:
+                        log('同时打开：出向转 ESTABLISHED')
+                    break
+        time.sleep(0.05)
+
+    if lst_ok:
+        try:
+            lst.close()
+        except OSError:
+            pass
+    if got is dial:
+        pass
+    elif got is not None:
+        try:
+            dial.close()
+        except OSError:
+            pass
+    else:
+        try:
+            dial.close()
+        except OSError:
+            pass
+        raise socket.timeout('同时打开超时 %s:%d（%d 秒）' % (host, int(port), int(timeout)))
+
+    try:
+        got.setblocking(True)
+        got.settimeout(None)
+    except OSError:
+        pass
+    return got
+
+
+# ------------------------------------------------------------------ 高层封装
+class PunchChannel(object):
+    """把"发现映射 → 通告 → 取对端映射 → 同时打开"串成一条通道。
+
+    信令复用 DHT 的 signal 存储，但存的地址是 TCP relay 观测到的 **TCP**
+    映射，不是 DHT 自己 observe 出来的 UDP 映射——两者在 NAT 上是独立的
+    映射表，混用会拿到一个打不通的端口。
+
+    键的约定：一方把 (自己, 映射) 写到 `<对端设备名>:tcp` 下，另一方读
+    `<自己设备名>:tcp` 并过滤掉自己写的，剩下的就是对端给的地址。
+    """
+
+    def __init__(self, seed, pub, boot, my_dev, relay, log=None,
+                 dht_node=None):
+        from okrp_dht import DHTNode
+        self.my_dev = my_dev
+        self.boot = boot
+        self.log = log
+        # 允许传 logging.Logger，也允许传 "一个字符串参数的函数"
+        if log is None:
+            self._emit = lambda _m: None
+        elif hasattr(log, 'info'):
+            self._emit = log.info
+        else:
+            self._emit = log
+        self.node = dht_node or DHTNode(pub, seed, bind='::', log=log)
+        if dht_node is None:
+            threading.Thread(target=self.node.serve_forever, daemon=True).start()
+        self.node.bootstrap(boot)
+        self.keep, self.mapping = discover(relay[0], int(relay[1]))
+        self.lport = self.keep.getsockname()[1]
+        self._emit('TCP 映射发现 本地端口 %d → 公网 %s:%d'
+                   % (self.lport, self.mapping[0], self.mapping[1]))
+
+    def key_for(self, dev):
+        return str(dev) + ':tcp'
+
+    def publish(self, target_dev):
+        """把自己的 TCP 映射写到对端的键下。"""
+        return self.node.announce_signal(self.key_for(target_dev), self.my_dev,
+                                         addrs=[self.mapping], peers=self.boot)
+
+    def collect(self):
+        """取对端写给我的地址，排除自己写的。"""
+        items = self.node.fetch_signal(self.key_for(self.my_dev), peers=self.boot)
+        return [x for x in items if x[0] != self.my_dev]
+
+    def attempt(self, target_dev, timeout=6.0):
+        """通告一次 + 取候选 + 同时打开。失败抛异常。"""
+        self.publish(target_dev)
+        cands = self.collect()
+        if not cands:
+            raise socket.timeout('TCP 打洞：%s 还没有通告地址' % target_dev)
+        last = None
+        for dev, host, port, _ts in cands:
+            try:
+                sock = punch(host, port, self.lport, timeout=timeout,
+                             log=None)
+                self._emit('TCP 打洞成功 %s:%d（本地端口 %d）'
+                           % (host, int(port), self.lport))
+                return sock
+            except Exception as e:
+                last = e
+                self._emit('TCP 打洞未成 %s:%d: %s' % (host, int(port), e))
+                continue
+        raise socket.timeout('TCP 打洞全部候选失败（%d 条）: %s' % (len(cands), last))
+
+
+# ------------------------------------------------------------------ 演示入口
+def main(argv):
+    import sys
+    if not argv:
+        print(__doc__)
+        return 1
+    role = argv[0]
+    opts = {}
+    i = 1
+    while i < len(argv):
+        if argv[i].startswith('--'):
+            opts[argv[i][2:]] = argv[i + 1] if i + 1 < len(argv) else ''
+            i += 2
+        else:
+            i += 1
+    if role == 'relay':
+        serve_relay(int(opts.get('port', 9201)), log=lambda *a: print(*a))
+        try:
+            while True:
+                time.sleep(5)
+        except KeyboardInterrupt:
+            return 0
+    if role == 'discover':
+        rp = opts.get('relay', '127.0.0.1:9201').split(':')
+        sock, m = discover(rp[0], int(rp[1]), int(opts.get('port', 0)))
+        print('公网映射 %s:%d（本地端口 %d）' % (m[0], m[1], sock.getsockname()[1]))
+        try:
+            while True:
+                time.sleep(5)
+        except KeyboardInterrupt:
+            return 0
+    print('未知角色: %s' % role)
+    return 1
+
+
+if __name__ == '__main__':
+    import sys as _sys
+    _sys.exit(main(_sys.argv[1:]))

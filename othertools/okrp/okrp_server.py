@@ -47,6 +47,8 @@ class Server(object):
         self.bytes_out = 0
         self.rejected = 0
         self.crypto_conns = 0
+        self.tcp_relay = str(cfg.get('tcp_relay') or '').strip()
+        self.tcp_punch_ok = 0
 
     def listen(self):
         addrs = [a.strip() for a in self.cfg['bind_addr'].split(',') if a.strip()]
@@ -201,6 +203,49 @@ class Server(object):
             except Exception:
                 pass
 
+    def serve_tcp_punch(self, peers, dev, relay_host, relay_port, interval=3.0):
+        """TCP 打洞：连 relay 拿到自己的 TCP 映射，通告出去，同时与对端
+        发起同时打开，接住的连接交给正常握手流程。
+
+        为什么要服务端也主动发：TCP 同时打开要求双方都往对方映射发 SYN，
+        只有一方发的话，入向 SYN 到不了对方的 SYN_SENT socket，NAT 也不会
+        为一条无人发起的新四元组开口子。
+        """
+        from okrp_tcpstun import PunchChannel, punch
+        ch = PunchChannel(self.seed, self.pub, peers, dev,
+                          (relay_host, relay_port), log=self.log)
+        self.log.info('TCP 打洞就绪 本地端口 %d 公网映射 %s:%d（设备 %s）',
+                      ch.lport, ch.mapping[0], ch.mapping[1], dev)
+        recent = {}
+        while True:
+            try:
+                cands = ch.collect()
+            except Exception:
+                cands = []
+            for cli_dev, host, port, ts in cands:
+                key = (cli_dev, host, int(port))
+                # 同一个地址 20 秒内只在没有活动连接时重试一次，避免狂打
+                if time.time() - recent.get(key, 0) < 20:
+                    continue
+                try:
+                    ch.publish(cli_dev)
+                except Exception:
+                    pass
+                try:
+                    conn = punch(host, int(port), ch.lport, timeout=6.0,
+                                 log=self.log.debug)
+                except Exception as e:
+                    self.log.debug('TCP 打洞 %s:%d 未成: %s', host, int(port), e)
+                    recent[key] = time.time()
+                    continue
+                recent[key] = time.time()
+                self.log.info('TCP 打洞接入 %s:%d（设备 %s）', host, int(port), cli_dev)
+                with self.lock:
+                    self.tcp_punch_ok += 1
+                threading.Thread(target=self._handle, args=(conn, (host, int(port))),
+                                 daemon=True).start()
+            time.sleep(interval)
+
     def serve_reverse(self, peers, fetch_dev, interval=2.0, count=4):
         """持续从 DHT 取客户端反向地址并拨入，始终维持 count 条在途反向连接。"""
         from okrp_dht import DHTNode
@@ -274,6 +319,8 @@ class Server(object):
                 'active_streams': self.active_streams,
                 'bytes_in': self.bytes_in, 'bytes_out': self.bytes_out,
                 'rejected': self.rejected,
+                'tcp_relay': bool(self.tcp_relay),
+                'tcp_punch_ok': self.tcp_punch_ok,
             }
 
     def _state_loop(self):
@@ -355,6 +402,20 @@ class Server(object):
         threading.Thread(target=self._state_loop, daemon=True).start()
         if self.cfg.get('status_addr'):
             threading.Thread(target=self._status_http, daemon=True).start()
+        if self.tcp_relay:
+            _r = self.tcp_relay.replace(' ', '').split(':')
+            _boot = [x.strip() for x in str(self.cfg.get('dht_bootstrap', '')).split(',') if x.strip()]
+            _powers = []
+            for it in _boot:
+                if ':' in it:
+                    h, p = it.rsplit(':', 1)
+                    _powers.append((h, int(p)))
+            if len(_r) >= 2 and _powers:
+                threading.Thread(target=self.serve_tcp_punch,
+                                 args=(_powers, self.cfg.get('dev') or socket.gethostname(),
+                                       _r[0], int(_r[1])), daemon=True).start()
+            else:
+                self.log.warning('tcp_relay 已配置但缺少 dht_bootstrap，TCP 打洞未启用')
         # 每 5 秒回收一次空闲状态
         for s in socks:
             t = threading.Thread(target=self._accept_loop, args=(s,), daemon=True)

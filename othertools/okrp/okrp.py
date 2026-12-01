@@ -192,6 +192,38 @@ def cmd_cli(args):
             ep.own_node = True
             return ep
         print('DHT 小流量通道就绪：本机 %s → 目标 %s' % (dev, target))
+    tcp_relay = getattr(args, 'tcp_relay', '') or str(confs[0]['link'][1].get('tcp_relay') or '')
+    if tcp_relay and transport is None:
+        if not boot:
+            _link = confs[0]['link'][1]
+            boot = _parse_peers(str(_link.get('dht', '')).replace(' ', ',').split(','))
+        if not boot:
+            _cfg = load_server_ini(DEFAULT_SRV)
+            boot = _parse_peers(str(_cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+        if not boot:
+            print('--tcp-relay 需要 --bootstrap 或配置里的 dht，用于交换 TCP 映射', file=sys.stderr)
+            return 2
+        from okrp_tcpstun import PunchChannel
+        seed, pub = load_privkey(key)
+        _r = tcp_relay.replace(' ', '').split(':')
+        if len(_r) < 2:
+            print('--tcp-relay 格式应为 host:port', file=sys.stderr)
+            return 2
+        dev = socket.gethostname()
+        srv_dev = confs[0]['link'][1].get('dev') or 'srv'
+        try:
+            ch = PunchChannel(seed, pub, boot, dev, (_r[0], int(_r[1])),
+                              log=setup_log('info'))
+        except Exception as e:
+            print('TCP 打洞通道初始化失败: %s' % e, file=sys.stderr)
+            return 2
+
+        def transport():
+            return ch.attempt(srv_dev)
+
+        print('TCP 打洞通道就绪：本机 %s 本地端口 %d 公网映射 %s:%d → 目标 %s'
+              % (dev, ch.lport, ch.mapping[0], ch.mapping[1], srv_dev))
+
     if reverse:
         import threading as _th
         from okrp_dht import DHTNode
@@ -294,6 +326,18 @@ def cmd_symnat(args):
     from okrp_symnat import main as symnat_main
     argv = ['--rounds', str(getattr(args, 'rounds', 10))]
     return symnat_main(argv) or 0
+
+
+def cmd_tcpstun(args):
+    import time as _t
+    from okrp_tcpstun import serve_relay
+    serve_relay(args.port, log=lambda m: print(m, flush=True), host=args.host)
+    print('TCP relay 已启动，Ctrl-C 退出')
+    try:
+        while True:
+            _t.sleep(5)
+    except KeyboardInterrupt:
+        return 0
 
 
 def cmd_keyinfo(args):
@@ -433,6 +477,8 @@ def main(argv=None):
     c.add_argument('--p2p', default='',
                    help='IPv4 打洞端口，与服务端 --p2p-port 一致，支持区间')
     c.add_argument('--dht-small', action='store_true', help='用 DHT 小流量通道承载控制帧')
+    c.add_argument('--tcp-relay', default='', metavar='HOST:PORT',
+                   help='TCP 映射发现与同时打开的 relay 地址，启用后优先用 TCP 打洞直连')
     c.add_argument('--reverse', type=int, default=0, metavar='PORT',
                    help='反向拨号：本机监听该端口等 srv 拨入，并把地址通告到 DHT')
     c.set_defaults(func=cmd_cli)
@@ -440,6 +486,11 @@ def main(argv=None):
     sn = sub.add_parser('symnat', help='对称 NAT 打洞验证（本机用户态模拟）')
     sn.add_argument('--rounds', type=int, default=10, help='每组的打洞轮数')
     sn.set_defaults(func=cmd_symnat)
+
+    ts = sub.add_parser('tcpstun', help='TCP 映射 relay（公网机器上跑）')
+    ts.add_argument('--port', type=int, default=9201)
+    ts.add_argument('--host', default='0.0.0.0')
+    ts.set_defaults(func=cmd_tcpstun)
 
     st = sub.add_parser('status', help='查看隧道状态')
     st.add_argument('--json', action='store_true', help='输出机器可读 JSON')
