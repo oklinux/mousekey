@@ -292,6 +292,7 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 | http / https | 是（服务器支持 Range 且 ≥1MB） | 单线程时自动从已有文件续传 | `-k` 忽略证书 |
 | ftp | 否 | 是（服务器支持 REST） | 大块 256KB 传输 |
 | file | 否 | — | 本地复制，带进度 |
+| ed2k | 是（多 peer 分片窗口并发） | 是（多分片按 hashset 校验后续传） | 电驴 eMule 客户端协议 |
 
 认证用 `-u 用户:密码`，或直接写在 URL 里 `https://user:pass@host/...`，凭据会被剥出，不会带进请求路径。
 
@@ -324,6 +325,21 @@ SSH 下使用的轻量网页工具，按场景自动选择渲染后端。四个�
 IPv6：DHT 双栈（IPv4 `nodes` + IPv6 `nodes6`，`values` 按连接族解析，v6 引导走域名 AAAA，并会用 v4 节点返回的 `nodes6` 当种子节点）；对等连接、监听端口（双栈 `::` 监听，IPv4 映射可连）、HTTP tracker 的 `peers6`、UDP tracker 按域名解析结果选 IPv4/IPv6 均支持；手动 peer 写 `[2001:db8::1]:6881` 即可。
 
 已知限制：LSD 只有 IPv4 组播 239.192.152.143:6771（BEP 14 本身只有 IPv4 定义）；不做全量 DHT 爬虫；不做上传限速、不做选择性下载全部文件；WebSocket tracker 走纯文本 announce，未在真实服务上验证过。
+
+#### eD2K / 电驴（纯标准库，不依赖 aMule/eMule）
+
+```bash
+./okwebview -d "ed2k://|file|xxx.exe|3389035|3D366ED505B977FC61C9A6EE01E96329|/" -o .
+./okwebview -d "ed2k://..." --ed2k-peer 1.2.3.4:4662      # 手动指定 peer
+./okwebview -d "ed2k://..." --ed2k-servers 1.2.3.4:4232   # 手动指定服务器
+```
+
+支持：自写 MD4（RFC1320）与 eD2K 哈希（分片 9728000 字节、片哈希串接再 MD4；单分片文件直接用文件 MD4）；server.met 解析（默认 upd.emule-security.org）；服务器 LOGIN 与 GET_SOURCES（登录需带服务器能力标签，只发名字/版本会被静默丢包）；客户端 HELLO、EMULEINFO、REQUESTFILENAME、SETREQFILEID/FILESTATUS、HASHSETREQUEST、STARTUPLOADREQ、REQUESTPARTS/SENDINGPART；按 FILESTATUS 位图只向该 peer 实际持有的分片要数据；多 peer 并行握手筛选（试拉一个块确认真的有数据），再按分片窗口并发拉取；多分片用 hashset 逐片 MD4 校验；已存在且校验通过的分片直接跳过（续传）。
+
+实测：真实 eMule peer 下 `eMule0.50a-Installer.exe`（3389035 字节），MD4 `3D366ED505B977FC61C9A6EE01E96329` 与链接一致；20MB/3 分片文件 hashset 全片校验通过；g9（Ubuntu 20.04）与 g2（Loongnix mips64 / Python 3.7）两机各自下完，sha256 完全相同（`28411261cb3f...c832`）。
+
+已知限制：只做 eD2K（TCP 服务器 + 客户端协议），不做 Kad（UDP Kademlia）；不做上传共享、积分、好友槽；eD2K 协议本身是 IPv4，IPv6 只在 BitTorrent/DHT 那条线支持；冷门文件可能全无源。
+
 
 互通情况：已与 Transmission 2.94 实测互通（5MB/20 分片单文件种子，4 线程下载完成后整文件 SHA1 与源一致）。针对其回包省略 length 字段的情况做了自适应解析，并给每条连接分配独立 peer id 避免被对端按重复 ID 断开。
 

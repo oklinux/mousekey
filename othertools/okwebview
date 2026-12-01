@@ -16,6 +16,7 @@ import hashlib
 import html
 import http.cookiejar
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -1266,7 +1267,9 @@ def repl(backend, cookie_file=None, insecure=False):
                     rest = args[1:]
                     out = rest[0] if rest else None
                     th = int(rest[1]) if len(rest) > 1 and rest[1].isdigit() else 4
-                    if is_torrent(target):
+                    if is_ed2k(target):
+                        run_ed2k(target, out, th)
+                    elif is_torrent(target):
                         run_bt(target, out or '.', th, insecure, 0)
                     else:
                         Downloader(target, out, threads=th,
@@ -1652,6 +1655,731 @@ def parse_peers(text):
             host, port = item.rsplit(':', 1)
             out.append((host.strip('[]'), int(port)))
     return out
+
+
+
+# ---------------- ED2K / eMule ----------------
+ED2K_TSIZE = 9728000
+ED2K_BSIZE = 18432
+ED2K_SERVERLIST = 'http://upd.emule-security.org/server.met'
+ED2K_STAG = 0x15
+
+
+def _md4(msg):
+    """纯 Python MD4（RFC1320）。"""
+    def rotl(x, n):
+        x &= 0xffffffff
+        return ((x << n) | (x >> (32 - n))) & 0xffffffff
+    h0, h1, h2, h3 = 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476
+    ml = len(msg) * 8
+    msg = msg + b'\x80'
+    msg += b'\x00' * ((56 - len(msg) % 64) % 64)
+    msg += struct.pack('<Q', ml)
+    for off in range(0, len(msg), 64):
+        x = struct.unpack('<16I', msg[off:off + 64])
+        a, b, c, d = h0, h1, h2, h3
+        for i in range(16):
+            k = i; s = (3, 7, 11, 19)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + ((b & c) | (~b & d)) + x[k], s)
+            elif i % 4 == 1:
+                d = rotl(d + ((a & b) | (~a & c)) + x[k], s)
+            elif i % 4 == 2:
+                c = rotl(c + ((d & a) | (~d & b)) + x[k], s)
+            else:
+                b = rotl(b + ((c & d) | (~c & a)) + x[k], s)
+        for i in range(16):
+            k = (i % 4) * 4 + i // 4; s = (3, 5, 9, 13)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + ((b & c) | (b & d) | (c & d)) + x[k] + 0x5a827999, s)
+            elif i % 4 == 1:
+                d = rotl(d + ((a & b) | (a & c) | (b & c)) + x[k] + 0x5a827999, s)
+            elif i % 4 == 2:
+                c = rotl(c + ((d & a) | (d & b) | (a & b)) + x[k] + 0x5a827999, s)
+            else:
+                b = rotl(b + ((c & d) | (c & a) | (d & a)) + x[k] + 0x5a827999, s)
+        order = (0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15)
+        for i in range(16):
+            k = order[i]; s = (3, 9, 11, 15)[i % 4]
+            if i % 4 == 0:
+                a = rotl(a + (b ^ c ^ d) + x[k] + 0x6ed9eba1, s)
+            elif i % 4 == 1:
+                d = rotl(d + (a ^ b ^ c) + x[k] + 0x6ed9eba1, s)
+            elif i % 4 == 2:
+                c = rotl(c + (d ^ a ^ b) + x[k] + 0x6ed9eba1, s)
+            else:
+                b = rotl(b + (c ^ d ^ a) + x[k] + 0x6ed9eba1, s)
+        h0 = (h0 + a) & 0xffffffff
+        h1 = (h1 + b) & 0xffffffff
+        h2 = (h2 + c) & 0xffffffff
+        h3 = (h3 + d) & 0xffffffff
+    return struct.pack('<4I', h0, h1, h2, h3)
+
+
+def ed2k_hash_parts(parts):
+    if len(parts) == 1:
+        return parts[0].hex().upper()
+    return _md4(b''.join(parts)).hex().upper()
+
+
+def ed2k_hash_file(path):
+    """返回 (ed2k 哈希, 大小, 分片哈希列表)"""
+    size = os.path.getsize(path)
+    parts = []
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(ED2K_TSIZE)
+            if not b:
+                break
+            parts.append(_md4(b))
+    if size and size % ED2K_TSIZE == 0:
+        parts.append(_md4(b''))
+    return ed2k_hash_parts(parts), size, parts
+
+
+ED2K_RE = re.compile(r'ed2k://\|file\|([^|]+)\|(\d+)\|([0-9a-fA-F]{32})\|', re.I)
+
+
+def is_ed2k(target):
+    return target.lower().startswith('ed2k://')
+
+
+def ed2k_parse(link):
+    m = ED2K_RE.search(link)
+    if not m:
+        raise ValueError('不是合法的 ed2k 链接: %s' % link)
+    return m.group(1), int(m.group(2)), m.group(3).upper()
+
+
+def _ed_tag_str(tid, val):
+    return b'\x02' + struct.pack('<H', 1) + bytes([tid]) + \
+        struct.pack('<H', len(val)) + val
+
+
+def _ed_tag_int(tid, val):
+    return b'\x03' + struct.pack('<H', 1) + bytes([tid]) + struct.pack('<I', val)
+
+
+def _ed_pkt(op, pl):
+    return b'\xe3' + struct.pack('<I', len(pl) + 1) + bytes([op]) + pl
+
+
+def _ed_hello():
+    tags = (_ed_tag_str(0x01, b'okwebview') + _ed_tag_int(0x11, 0x3c) +
+            _ed_tag_int(0xf9, 0))
+    return _ed_pkt(0x01, b'\x10' + os.urandom(16) + struct.pack('<I', 0x00ABCDEF) +
+                   struct.pack('<H', 4662) + struct.pack('<I', 3) + tags +
+                   struct.pack('<I', 0) + struct.pack('<H', 0))
+
+
+def _ed_muleinfo():
+    tags = (_ed_tag_int(0x20, 0) + _ed_tag_int(0x22, 4) +
+            _ed_tag_int(0x21, 4662) + _ed_tag_int(0x23, 3) +
+            _ed_tag_int(0x24, 1) + _ed_tag_int(0x25, 2) +
+            _ed_tag_int(0x27, 3 | 128))
+    rest = b'\x01\x01\x01' + struct.pack('<I', 7) + tags
+    return b'\xc5' + struct.pack('<I', len(rest)) + rest
+
+
+class _EdSocket:
+    def __init__(self, sock):
+        self.s = sock
+        self.buf = b''
+
+    def send(self, data):
+        self.s.sendall(data)
+
+    def recv_pkt(self, timeout):
+        self.s.settimeout(timeout)
+        while True:
+            while len(self.buf) >= 6:
+                ln = struct.unpack('<I', self.buf[1:5])[0]
+                if ln < 1 or ln > 0x1000000:
+                    raise ValueError('bad ed2k frame')
+                if len(self.buf) < 5 + ln:
+                    break
+                proto = self.buf[0]
+                op = self.buf[5]
+                pl = self.buf[6:5 + ln]
+                self.buf = self.buf[5 + ln:]
+                return proto, op, pl
+            d = self.s.recv(65536)
+            if not d:
+                raise EOFError
+            self.buf += d
+
+
+def ed2k_load_servers(verbose=False):
+    """取 server.met，解析服务器列表 (ip, port)。"""
+    try:
+        req = urllib.request.Request(ED2K_SERVERLIST, headers={'User-Agent': 'okwebview'})
+        data = urllib.request.urlopen(req, timeout=15).read()
+    except Exception as e:
+        if verbose:
+            print('  server.met 拉取失败: %s' % e)
+        return []
+    if len(data) < 5:
+        return []
+    n = struct.unpack('<I', data[1:5])[0]
+    p = 5
+    out = []
+    for _ in range(min(n, 400)):
+        if p + 10 > len(data):
+            break
+        ip = socket.inet_ntoa(data[p:p + 4])
+        port = struct.unpack('<H', data[p + 4:p + 6])[0]
+        tc = struct.unpack('<I', data[p + 6:p + 10])[0]
+        p += 10
+        q = p
+        try:
+            for _ in range(tc):
+                t = data[q]; q += 1
+                if t == 0x02:
+                    nl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + nl
+                    vl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + vl
+                elif t == 0x03:
+                    nl = struct.unpack('<H', data[q:q + 2])[0]; q += 2 + nl + 4
+                else:
+                    raise ValueError('tag %02x' % t)
+        except Exception:
+            break
+        p = q
+        if 0 < port < 65536:
+            out.append((ip, port))
+    return out
+
+
+def ed2k_find_sources(servers, fhash, fsize, want=40, timeout=8, verbose=False):
+    """逐个登录服务器取源，返回 [(ip, port)]"""
+    seen = set()
+    out = []
+    hbytes = bytes.fromhex(fhash)
+    for ip, port in servers[:40]:
+        if len(out) >= want:
+            break
+        try:
+            s = socket.create_connection((ip, port), timeout)
+            s.settimeout(timeout)
+            ed = _EdSocket(s)
+            tags = (_ed_tag_str(0x01, b'okwebview') + _ed_tag_int(0x11, 0x3c) +
+                    _ed_tag_int(0x20, 0x011d) + _ed_tag_int(0x0f, 4662) +
+                    _ed_tag_int(0xf9, 0) + _ed_tag_int(0xfb, 60 << 10))
+            ed.send(_ed_pkt(0x01, os.urandom(16) + struct.pack('<I', 0x11223344) +
+                            struct.pack('<H', 4662) + struct.pack('<I', 6) + tags))
+            got_id = False
+            for _ in range(12):
+                proto, op, pl = ed.recv_pkt(timeout)
+                if op == 0x40 and proto == 0xe3:
+                    got_id = True
+                    break
+            if not got_id:
+                s.close()
+                continue
+            ed.send(_ed_pkt(0x19, hbytes + struct.pack('<I', fsize)))
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                proto, op, pl = ed.recv_pkt(max(1, timeout - 1))
+                if proto != 0xe3 or op != 0x42 or len(pl) < 17:
+                    continue
+                if pl[:16] != hbytes:
+                    continue
+                cnt = pl[16]
+                p = 17
+                for _ in range(cnt):
+                    if p + 6 > len(pl):
+                        break
+                    a = socket.inet_ntoa(pl[p:p + 4])
+                    pt = struct.unpack('<H', pl[p + 4:p + 6])[0]
+                    p += 6
+                    if a in ('0.0.0.0',) or pt == 0:
+                        continue
+                    if (a, pt) in seen:
+                        continue
+                    seen.add((a, pt))
+                    out.append((a, pt))
+                break
+            s.close()
+            if verbose:
+                print('  %s:%d 源 %d 个' % (ip, port, len(out)))
+        except Exception as e:
+            if verbose:
+                print('  %s:%d %s' % (ip, port, e))
+            continue
+    return out
+
+
+class _EdPeer:
+    def __init__(self, ip, port, fhash, fsize, out, lock, verbose=False):
+        self.ip, self.port = ip, port
+        self.hb = bytes.fromhex(fhash)
+        self.fhash, self.fsize = fhash, fsize
+        self.out, self.lock = out, lock
+        self.v = verbose
+        self.sock = None
+        self.ed = None
+        self.have_parts = None
+        self.bitfield = None
+
+    def connect(self, timeout=8):
+        s = socket.create_connection((self.ip, self.port), timeout)
+        self.sock = s
+        self.ed = _EdSocket(s)
+        self.ed.send(_ed_hello())
+        self.ed.send(_ed_muleinfo())
+        got_hello = False
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xe3 and op == 0x4c:
+                got_hello = True
+                break
+            if proto == 0xe3 and op in (0x48, 0x4e):
+                raise ValueError('refused')
+        if not got_hello:
+            raise ValueError('no hello answer')
+        self.ed.send(_ed_pkt(0x58, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto != 0xe3:
+                continue
+            if op == 0x59:
+                break
+            if op == 0x48:
+                raise ValueError('no such file')
+        else:
+            raise ValueError('no file answer')
+        self.ed.send(_ed_pkt(0x4f, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto != 0xe3:
+                continue
+            if op == 0x50:
+                try:
+                    cnt = struct.unpack('<H', pl[16:18])[0]
+                    if cnt:
+                        self.bitfield = pl[18:18 + (cnt + 7) // 8]
+                except Exception:
+                    self.bitfield = None
+                break
+            if op == 0x48:
+                raise ValueError('no such file')
+        else:
+            raise ValueError('no file status')
+        if self.fsize > ED2K_TSIZE:
+            self.ed.send(_ed_pkt(0x51, self.hb))
+            t0 = time.time()
+            while time.time() - t0 < timeout:
+                proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+                if proto == 0xe3 and op == 0x52 and len(pl) >= 2:
+                    n = struct.unpack('<H', pl[:2])[0]
+                    hs = []
+                    for i in range(n):
+                        hs.append(pl[2 + i * 16:2 + (i + 1) * 16])
+                    self.have_parts = hs
+                    break
+            if self.have_parts is None:
+                raise ValueError('no hashset')
+        self.ed.send(_ed_pkt(0x54, self.hb))
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xe3 and op == 0x55:
+                return True
+            if proto == 0xe3 and op in (0x5c, 0x4e, 0x57):
+                raise ValueError('queued')
+            if proto == 0xc5 and op in (0x60,):
+                if len(pl) >= 2 and struct.unpack('<H', pl[:2])[0] > 0:
+                    raise ValueError('queued')
+        raise ValueError('no slot')
+
+    def has_part(self, pi):
+        if not self.bitfield:
+            return True
+        byte = pi // 8
+        if byte >= len(self.bitfield):
+            return False
+        return bool(self.bitfield[byte] & (1 << (7 - pi % 8)))
+
+    def send_request(self, blocks):
+        for i in range(0, len(blocks), 3):
+            grp = blocks[i:i + 3]
+            st = [b[0] for b in grp] + [0] * (3 - len(grp))
+            en = [b[1] for b in grp] + [0] * (3 - len(grp))
+            self.ed.send(_ed_pkt(0x47, self.hb +
+                                b''.join(struct.pack('<I', x) for x in st) +
+                                b''.join(struct.pack('<I', x) for x in en)))
+
+    def drain(self, seconds):
+        got = {}
+        t0 = time.time()
+        while time.time() - t0 < seconds:
+            try:
+                proto, op, pl = self.ed.recv_pkt(max(0.5, seconds - (time.time() - t0)))
+            except Exception:
+                break
+            if proto != 0xe3:
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                if b > a:
+                    got[(a, b)] = pl[24:]
+        return got
+
+    def request_batch(self, blocks, timeout=12):
+        """一次发多个 REQUESTPARTS 包（每包最多 3 块），收齐返回。"""
+        for i in range(0, len(blocks), 3):
+            grp = blocks[i:i + 3]
+            st = [b[0] for b in grp] + [0] * (3 - len(grp))
+            en = [b[1] for b in grp] + [0] * (3 - len(grp))
+            self.ed.send(_ed_pkt(0x47, self.hb +
+                                b''.join(struct.pack('<I', x) for x in st) +
+                                b''.join(struct.pack('<I', x) for x in en)))
+        got = {}
+        total = sum(b - a for a, b in blocks)
+        t0 = time.time()
+        while time.time() - t0 < timeout and sum(b - a for (a, b) in got) < total:
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 2))
+            if proto != 0xe3:
+                if proto == 0xc5:
+                    break
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                got[(a, b)] = pl[24:]
+        return got
+
+    def request(self, blocks, timeout=12):
+        """blocks: [(start,end)] 最多 3 个；读回数据并写盘"""
+        st = [b[0] for b in blocks] + [0] * (3 - len(blocks))
+        en = [b[1] for b in blocks] + [0] * (3 - len(blocks))
+        req = self.hb + b''.join(struct.pack('<I', x) for x in st) + \
+            b''.join(struct.pack('<I', x) for x in en)
+        self.ed.send(_ed_pkt(0x47, req))
+        got = {}
+        t0 = time.time()
+        while time.time() - t0 < timeout and len(got) < len(blocks):
+            proto, op, pl = self.ed.recv_pkt(max(1, timeout - 1))
+            if proto == 0xc5:
+                return got
+            if proto != 0xe3:
+                continue
+            if op == 0x46 and len(pl) >= 24:
+                a = struct.unpack('<I', pl[16:20])[0]
+                b = struct.unpack('<I', pl[20:24])[0]
+                chunk = pl[24:]
+                got[(a, b)] = chunk
+        return got
+
+
+
+def run_ed2k(link, out=None, threads=4, timeout=10, verbose=False,
+             server_list=None, peers_extra=None):
+    """ed2k:// 下载：服务器找源、并发握手筛选可用 peer，再按块多线程拉取。"""
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    name, size, fhash = ed2k_parse(link)
+    path = os.path.join(out, name) if out and os.path.isdir(out) else (out or name)
+    print('ed2k 文件: %s  %d 字节  %s' % (name, size, fhash))
+    if os.path.exists(path) and os.path.getsize(path) == size:
+        if ed2k_hash_file(path)[0] == fhash:
+            print('已存在且校验通过: %s' % path)
+            return True
+    nparts = max(1, (size + ED2K_TSIZE - 1) // ED2K_TSIZE)
+
+    servers = [] if peers_extra else ed2k_load_servers(verbose)
+    if server_list:
+        servers = list(server_list) + servers
+    print('服务器 %d 个，找源中...' % len(servers))
+    sources = list(peers_extra or []) + ed2k_find_sources(
+        servers, fhash, size, want=max(20, threads * 10),
+        timeout=timeout, verbose=verbose)
+
+    def _ok_src(x):
+        ip, port = x
+        try:
+            a, b, c, d = [int(v) for v in ip.split('.')]
+        except Exception:
+            return False
+        if (a, b, c, d) == (127, 0, 0, 1):
+            return True
+        if a == 0 or a >= 240 or a == 127 or (a == 169 and b == 254):
+            return False
+        if a <= 15 or 224 <= a <= 239:
+            return False
+        if b == 0 and c == 0:
+            return False
+        if not (0 < port < 65536):
+            return False
+        return True
+    sources = [x for x in sources if _ok_src(x)]
+    print('可用源地址 %d 个' % len(sources))
+    if not sources:
+        print('没找到源（该文件可能没被服务器收录，或所有源都离线）')
+        return False
+
+    if not os.path.exists(path) or os.path.getsize(path) != size:
+        with open(path, 'wb') as f:
+            f.truncate(size)
+    f = open(path, 'r+b')
+
+    missing = []
+    for pi in range(nparts):
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        for off in range(0, plen, ED2K_BSIZE):
+            missing.append((pi, base + off, base + min(off + ED2K_BSIZE, plen)))
+    holding = [dict() for _ in range(nparts)]
+    part_hashes = [None] * nparts
+    lock = threading.Lock()
+    stats = {'bytes': 0}
+    t0 = time.time()
+
+    # 阶段一：并发握手，筛出能立即给槽的 peer
+    src_q = list(sources)
+    q_lock = threading.Lock()
+    ready = []
+    ready_lock = threading.Lock()
+    stop_probe = threading.Event()
+    stop_dl = threading.Event()
+
+    def probe():
+        while not stop_probe.is_set():
+            with q_lock:
+                if not src_q:
+                    return
+                ip, port = src_q.pop(0)
+            with ready_lock:
+                if len(ready) >= max(threads, 6):
+                    stop_probe.set()
+                    return
+            edp = _EdPeer(ip, port, fhash, size, None, lock, verbose)
+            try:
+                edp.connect(timeout)
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 不可用: %s' % (ip, port, e))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                probe_block = (0, min(ED2K_BSIZE, size))
+                if not edp.request([probe_block], max(6, timeout)):
+                    raise ValueError('试拉无数据')
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 试拉失败: %s' % (ip, port, e))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            if not any(edp.has_part(i) for i in range(nparts)):
+                if verbose:
+                    print('  %s:%d 无所需分片，跳过' % (ip, port))
+                try:
+                    edp.sock.close()
+                except Exception:
+                    pass
+                continue
+            with ready_lock:
+                ready.append(edp)
+            if verbose:
+                print('  %s:%d 就绪 (%.1fs)' % (ip, port, time.time() - t0))
+
+    probe_threads = [threading.Thread(target=probe, daemon=True)
+                     for _ in range(min(len(sources), max(4, threads * 2)))]
+    for th in probe_threads:
+        th.start()
+    while any(t.is_alive() for t in probe_threads):
+        time.sleep(1)
+    stop_probe.set()
+    print('可用 peer %d 个' % len(ready))
+    if not ready:
+        f.close()
+        print('全部源握手失败（多半均已离线或拒绝服务）')
+        return False
+    for edp in ready:
+        for i, h in enumerate(edp.have_parts or []):
+            if i < nparts and part_hashes[i] is None:
+                part_hashes[i] = h
+
+    cov = []
+    for pi in range(nparts):
+        plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+        cov.append(bytearray((plen + 1023) // 1024))
+
+    # 续传：已有数据的分片先用 hashset 校验，通过则跳过
+    for pi in range(nparts):
+        ph = part_hashes[pi]
+        if not ph:
+            continue
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        try:
+            with open(path, 'rb') as rf:
+                rf.seek(base)
+                buf = rf.read(plen)
+        except Exception:
+            continue
+        if len(buf) == plen and _md4(buf) == ph:
+            for k in range(len(cov[pi])):
+                cov[pi][k] = 1
+            stats['bytes'] += plen
+            if verbose:
+                print('  分片 %d 已存在且校验通过，跳过' % (pi + 1))
+
+    # 阶段二：每个 peer 一个线程，从窗口队列取活
+    # 进度按 1KB 粒度记录（eMule 每包可能小于请求区间）
+    claimed_parts = [False] * nparts
+    block_lock = threading.Lock()
+
+    def first_missing(pi):
+        c = cov[pi]
+        for k in range(len(c)):
+            if not c[k]:
+                return k * 1024
+        return -1
+
+    def part_complete(pi):
+        return first_missing(pi) < 0
+
+    def mark(pi, a, length):
+        base = pi * ED2K_TSIZE
+        s0 = (a - base) // 1024
+        s1 = (a - base + length + 1023) // 1024
+        c = cov[pi]
+        new_bytes = 0
+        for k in range(s0, min(s1, len(c))):
+            if not c[k]:
+                c[k] = 1
+                new_bytes += min(1024, (len(c) - k) * 1024 if k == len(c) - 1 else 1024)
+        return new_bytes
+
+    def covered_bytes():
+        return sum(sum(c) * 1024 for c in cov)
+
+    windows = []
+    for pi in range(nparts):
+        plen = min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+        for off in range(0, plen, 552960):
+            windows.append([pi, off, min(off + 552960, plen)])
+    win_lock = threading.Lock()
+
+    def first_missing_in(pi, off, end):
+        base = pi * ED2K_TSIZE
+        c = cov[pi]
+        k = off // 1024
+        kend = end // 1024
+        while k < kend:
+            if not c[k]:
+                return k * 1024
+            k += 1
+        return -1
+
+    def worker(edp):
+        allowed = [edp.has_part(i) for i in range(nparts)]
+        while not stop_dl.is_set():
+            with win_lock:
+                w = None
+                for item in windows:
+                    if allowed[item[0]] and first_missing_in(*item) >= 0:
+                        w = item
+                        windows.remove(item)
+                        break
+            if w is None:
+                return
+            pi, woff, wend = w
+            base = pi * ED2K_TSIZE
+            idle = 0
+            try:
+                while not stop_dl.is_set():
+                    off = first_missing_in(pi, woff, wend)
+                    if off < 0:
+                        break
+                    end = min(off + 552960, wend)
+                    edp.send_request([(base + off, base + end)])
+                    got = edp.drain(3)
+                    if not got:
+                        idle += 1
+                        if idle >= 3:
+                            break
+                        continue
+                    idle = 0
+                    added = 0
+                    with lock:
+                        for (a, b), data in got.items():
+                            if a < base or a >= base + plen_of(pi) or len(data) != b - a:
+                                continue
+                            f.seek(a)
+                            f.write(data)
+                            added += mark(pi, a, len(data))
+                        stats['bytes'] += added
+            except Exception as e:
+                if verbose:
+                    print('  %s:%d 断开: %s' % (edp.ip, edp.port, e))
+            finally:
+                with win_lock:
+                    if first_missing_in(pi, woff, wend) >= 0:
+                        windows.append([pi, woff, wend])
+
+    def plen_of(pi):
+        return min(ED2K_TSIZE, size - pi * ED2K_TSIZE)
+
+    dl_threads = [threading.Thread(target=worker, args=(p,), daemon=True)
+                  for p in ready]
+    for th in dl_threads:
+        th.start()
+    last = 0
+    while any(t.is_alive() for t in dl_threads):
+        time.sleep(1)
+        with lock:
+            b = stats['bytes']
+        if time.time() - last >= 2:
+            last = time.time()
+            print('  %.1f%%  %.0f KB  %.1f KB/s' % (
+                100.0 * b / size, b / 1024.0,
+                b / 1024.0 / max(1.0, time.time() - t0)))
+    stop_dl.set()
+    for th in dl_threads:
+        th.join()
+    f.flush()
+    f.close()
+
+    missing_parts = [i + 1 for i in range(nparts) if not part_complete(i)]
+    if missing_parts:
+        print('未完成分片: %s' % ','.join(map(str, missing_parts)))
+        return False
+
+    bad = []
+    for pi in range(nparts):
+        ph = part_hashes[pi]
+        if ph is None:
+            continue
+        base = pi * ED2K_TSIZE
+        plen = min(ED2K_TSIZE, size - base)
+        with open(path, 'rb') as rf:
+            rf.seek(base)
+            buf = rf.read(plen)
+        if len(buf) != plen or _md4(buf) != ph:
+            bad.append(pi + 1)
+    if bad:
+        print('分片校验失败: %s' % ','.join(map(str, bad)))
+        return False
+    ok_hash, _, _ = ed2k_hash_file(path)
+    if ok_hash != fhash:
+        print('ed2k 哈希校验失败: %s != %s' % (ok_hash, fhash))
+        return False
+    print('完成: %s (%d 字节) 校验通过 %s  %.0f KB/s' % (
+        path, size, ok_hash, size / 1024.0 / max(1.0, time.time() - t0)))
+    return True
 
 
 def is_torrent(target):
@@ -3284,12 +4012,23 @@ def main():
                     help='禁用 DHT（默认开启，用 UDP 6881 附近的端口）')
     ap.add_argument('--bt-seed', type=int, default=0,
                     help='下载完成后继续做种 N 秒')
+    ap.add_argument('--ed2k-servers', help='逗号分隔的 ed2k 服务器 ip:port，优先使用')
+    ap.add_argument('--ed2k-peer', help='手动指定 ed2k peer，ip:port[,ip:port]')
     ap.add_argument('--list-backends', action='store_true', help='显示各后端可用性')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
 
     if args.download:
         try:
+            if is_ed2k(args.download):
+                srv = None
+                if args.ed2k_servers:
+                    srv = [(x.rsplit(':', 1)[0], int(x.rsplit(':', 1)[1]))
+                           for x in args.ed2k_servers.split(',') if ':' in x]
+                return 0 if run_ed2k(args.download, args.output, args.threads,
+                                     verbose=args.verbose,
+                                     server_list=srv,
+                                     peers_extra=parse_peers(args.ed2k_peer)) else 1
             if is_torrent(args.download):
                 return run_bt(args.download, args.output or '.', args.threads,
                               args.insecure, args.bt_pieces,
