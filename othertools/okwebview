@@ -1852,6 +1852,7 @@ class DHTNode(object):
         self.bt_port = bt_port or port
         self.verbose = verbose
         self.nodes = {}          # nid -> [ip, port, last_seen]
+        self.extra6 = []         # v4 节点返回的 nodes6，喂给 v6 实例
         self.peers = {}          # infohash -> set(addr) 自己收到的 announce
         self.tokens = {}         # token -> (addr, infohash)
         self.lock = threading.Lock()
@@ -1934,7 +1935,9 @@ class DHTNode(object):
                     pass
 
     def _add_node(self, addr, nid):
-        if not nid or len(nid) != 20 or addr[0] in ('0.0.0.0',):
+        if not nid or len(nid) != 20 or addr[0] in ('0.0.0.0', '::'):
+            return
+        if (self.family == 6) != (':' in addr[0]):
             return
         import time
         with self.lock:
@@ -1997,7 +2000,11 @@ class DHTNode(object):
         import time
         for host, port in DHT_BOOTSTRAP:
             try:
-                addr = (socket.gethostbyname(host), port)
+                if self.family == 6:
+                    addr = socket.getaddrinfo(host, port, socket.AF_INET6,
+                                              socket.SOCK_DGRAM)[0][4][:2]
+                else:
+                    addr = (socket.gethostbyname(host), port)
             except OSError:
                 continue
             r = self.call(addr, 'find_node',
@@ -2005,12 +2012,22 @@ class DHTNode(object):
                           timeout=timeout)
             if r:
                 self._add_node(addr, r.get(b'id'))
-                for nid, a in _unpack_nodes(r.get(b'nodes', b'')) + \
-                        _unpack_nodes(r.get(b'nodes6', b''), 6):
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
                     self._add_node(a, nid)
+                if self.family == 4:
+                    self.extra6.extend(_unpack_nodes(r.get(b'nodes6', b''), 6))
         if self.verbose:
             print('  DHT 引导完成，节点 %d 个' % len(self.nodes))
         return len(self.nodes)
+
+    def seed_nodes(self, pairs):
+        n = 0
+        for nid, a in pairs:
+            if self.family == 6 and ':' not in a[0]:
+                continue
+            self._add_node(a, nid)
+            n += 1
+        return n
 
     def get_peers(self, infohash, timeout=30, want=60):
         """迭代查找 infohash 的 peer，返回 (addr 集合, 可 announce 的 token 列表)。"""
@@ -2068,10 +2085,11 @@ class DHTNode(object):
                             found.update(_unpack_peers(v))
                 if r.get(b'token'):
                     tokens.append((item[1], r[b'token']))
-                for nid, a in _unpack_nodes(r.get(b'nodes', b'')) + \
-                        _unpack_nodes(r.get(b'nodes6', b''), 6):
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
                     self._add_node(a, nid)
                     pool.append((nid, a, time.time()))
+                if self.family == 4:
+                    self.extra6.extend(_unpack_nodes(r.get(b'nodes6', b''), 6))
             pool.sort(key=lambda x: _xor_dist(x[0], infohash))
             if self.verbose and found:
                 print('  DHT 已找到 %d 个 peer' % len(found))
@@ -2999,7 +3017,16 @@ class BTClient(object):
 
     def _dht_discover(self):
         peers = []
-        for node in self._start_dht():
+        nodes = self._start_dht()
+        if len(nodes) == 2:
+            try:
+                if nodes[0].bootstrap() and nodes[0].extra6:
+                    n = nodes[1].seed_nodes(nodes[0].extra6)
+                    if self.verbose:
+                        print('  DHTv6 从 v4 节点拿到 %d 个 v6 节点' % n)
+            except Exception:
+                pass
+        for node in nodes:
             try:
                 if not node.bootstrap():
                     if self.verbose:
