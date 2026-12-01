@@ -1,0 +1,34 @@
+[Unit]
+Description=okrp reverse proxy (cli)
+Documentation=file:/usr/share/doc/okrp/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/okrp/service.conf
+Environment=OKRP_ROLE=cli
+# 客户端默认按目录批量加载；单份配置可改成具体 .okr 路径
+Environment=OKRP_CONF=/etc/okrp
+
+User=okrp
+Group=okrp
+WorkingDirectory=/
+
+# 默认 --dir 批量加载；单份配置改成：ExecStart=/usr/bin/okrp cli -c /etc/okrp/ssh.okr
+ExecStart=/usr/bin/okrp cli --dir ${OKRP_CONF} $OKRP_ARGS
+
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
+LimitNOFILE=65535
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/okrp /var/log/okrp
+
+[Install]
+WantedBy=multi-user.target

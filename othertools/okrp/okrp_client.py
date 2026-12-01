@@ -7,6 +7,7 @@ import collections
 import json
 import os
 import queue
+import signal
 import socket
 import struct
 import threading
@@ -563,6 +564,17 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
         if not conf['ports']:
             log.warning('%s 没有 [port] 段', conf.get('path'))
     write_state(tunnels)
+
+    def on_term(signum, _frame):
+        log.info('收到信号 %d，退出', signum)
+        write_state(tunnels)
+        raise SystemExit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, on_term)
+        except (ValueError, OSError):
+            pass
     try:
         while True:
             time.sleep(3)

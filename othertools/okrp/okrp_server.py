@@ -4,6 +4,7 @@
 
 import base64
 import os
+import signal
 import socket
 import struct
 import threading
@@ -12,16 +13,17 @@ import time
 from okrp_common import (T_CLOSE, T_DATA, T_HELLO, T_HELLO_ACK, T_OPEN,
                          T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG, T_STREAM,
                          VERSION, ed25519_sign, ed25519_verify, fingerprint, jdump,
-                         jload, load_privkey, pack_frame, recv_frame,
-                         send_frame, setup_log, write_state_file)
+                         jload, load_privkey, load_server_ini, pack_frame,
+                         recv_frame, send_frame, setup_log, write_state_file)
 from okrp_crypto import Link, SessionKeys, x25519, x25519_keypair
 
 MAX_CHUNK = 65536
 
 
 class Server(object):
-    def __init__(self, cfg, key_path, log=None):
+    def __init__(self, cfg, key_path, log=None, conf_path=None):
         self.cfg = cfg
+        self.conf_path = conf_path
         self.log = log or setup_log(cfg.get('log_level', 'info'),
                                     fmt=cfg.get('log_format', 'text'))
         self.seed, self.pub = load_privkey(key_path)
@@ -249,8 +251,50 @@ class Server(object):
         self.log.info('状态接口 http://%s/ （只读 JSON，建议只绑回环）', addr)
         httpd.serve_forever()
 
+    def _install_signals(self):
+        """SIGTERM 优雅退出，SIGHUP 重载可热更新的策略项（供 init/systemd 使用）。"""
+        def on_term(signum, _frame):
+            self.log.info('收到信号 %d，准备退出', signum)
+            raise SystemExit(0)
+
+        def on_hup(_signum, _frame):
+            self.log.info('收到 SIGHUP，重新加载配置')
+            self.reload()
+
+        for sig, fn in ((signal.SIGTERM, on_term), (signal.SIGINT, on_term),
+                        (signal.SIGHUP, on_hup)):
+            try:
+                signal.signal(sig, fn)
+            except (ValueError, OSError):
+                pass
+
+    def reload(self):
+        """只重载能安全热切换的项：白名单、加密/复用开关、日志级别。"""
+        if not self.conf_path:
+            self.log.warning('没有配置文件路径，SIGHUP 忽略')
+            return False
+        try:
+            new = load_server_ini(self.conf_path)
+        except Exception as e:
+            self.log.warning('重载配置失败: %s', e)
+            return False
+        self.whitelist = [x.strip() for x in new.get('ip_whitelist', '').split(',')
+                          if x.strip()]
+        for k in ('crypto_enable', 'crypto_required', 'mux_enable'):
+            self.cfg[k] = new.get(k, self.cfg.get(k))
+        lvl = new.get('log_level')
+        if lvl:
+            self.cfg['log_level'] = lvl
+            self.log.setLevel(getattr(__import__('logging'), lvl.upper(),
+                                      self.log.level))
+        self.log.info('配置已重载 白名单=%d 加密=%s 必须加密=%s 复用=%s',
+                      len(self.whitelist), self.cfg.get('crypto_enable'),
+                      self.cfg.get('crypto_required'), self.cfg.get('mux_enable'))
+        return True
+
     def serve_forever(self):
         socks = self.listen()
+        self._install_signals()
         threading.Thread(target=self._state_loop, daemon=True).start()
         if self.cfg.get('status_addr'):
             threading.Thread(target=self._status_http, daemon=True).start()

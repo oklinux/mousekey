@@ -13,6 +13,7 @@
 | 3 | IPv4 P2P 打洞（同端口 listen+connect 混合） | 完成（对称 NAT 结论见下） |
 | 4 | DHT 小流量通道（分片、滑窗、限速、反向拨号） | 完成 |
 | 5 | 安全加固：隧道加密、单连接多路复用、结构化日志、状态接口 | 完成 |
+| 5.1 | 系统服务化：SysV/rc.d 脚本、systemd 单元、SIGTERM 优雅退出、SIGHUP 热重载 | 完成 |
 
 当前版本 **0.4.0**。
 
@@ -88,8 +89,53 @@ log_format = json     # text | json
 - 私钥只需要读权限：`chmod 600 /etc/okrp/*.key`，`cli` 与 `srv` 都以普通用户运行即可，只有端口 < 1024 时才需要 `setcap` 或 root。
 - `.okr` 里含远端公钥与地址，建议 `chmod 600`；`server.ini` 含绑定地址与白名单，同样建议 0600。
 - 状态文件与 HTTP 接口包含设备名、端口、指纹、流量计数，只应给本机或受信内网看：`status_addr` 建议只绑 `127.0.0.1`，不要把 7801 暴露到公网。
-- systemd 单元见 `okrp.service`，默认 `User=okrp`、`ProtectSystem=strict`、只放开 `/run/okrp` 写权限。
 - 常用排查：`ss -ltnp | grep 7000` 看服务端在不在听；`okrp status --json` 看 `state` 与 `last_error`；服务端 `WARNING` 行会带具体失败原因（目标端口拒绝、签名校验失败、加密帧校验失败等）。
+
+## 系统服务：SysV / systemd
+
+两种方式共用一份配置：`/etc/okrp/service.conf`（可由环境变量 `OKRP_SERVICE_CONF` 改路径），里面描述「跑哪个角色、用哪份配置、pid/日志放哪」。示例见 `service.example.conf`：
+
+```
+OKRP_ROLE=srv
+OKRP_CONF=/etc/okrp/server.ini
+OKRP_KEY=/etc/okrp/server.key
+OKRP_BIN=/usr/bin/okrp
+PIDFILE=/run/okrp/okrp.pid
+LOGFILE=/var/log/okrp/okrp.log
+OKRP_STOP_WAIT=10
+```
+
+`OKRP_BIN` 允许带参数（如 `OKRP_BIN="python3 /opt/okrp/okrp.py"`），适合还没装到 `/usr/bin` 的场合。`RUNAS=okrp` 时若以 root 启动会切到该用户。
+
+**SysV / rc.d**
+
+```
+install -m 755 okrp.init /etc/init.d/okrp          # Debian/Ubuntu
+# 或 Slackware：install -m 755 okrp.init /etc/rc.d/rc.okrp
+ln -s ../init.d/okrp /etc/rc2.d/S90okrp            # 开机自启（按发行版惯例）
+sh /etc/init.d/okrp start
+sh /etc/init.d/okrp status
+sh /etc/init.d/okrp reload      # 发 SIGHUP，热重载白名单/加密/复用/日志级别
+sh /etc/init.d/okrp stop
+```
+
+脚本是 POSIX sh，不依赖 start-stop-daemon：启动时由子进程自己写 pid 文件（`$$` 在 `exec` 前后不变），所以 pid 一定指向真正的 okrp 进程，不会出现 pid 复用误判。`status` 会再校验 `/proc/<pid>/cmdline` 里是否含 `okrp`。`stop` 先 SIGTERM 等 `OKRP_STOP_WAIT` 秒，超时才 SIGKILL。
+
+**systemd**
+
+```
+install -m 644 okrp.service        /etc/systemd/system/
+install -m 644 okrp-client.service /etc/systemd/system/   # 只跑客户端时才装
+systemctl daemon-reload
+systemctl enable --now okrp
+systemctl reload okrp            # == ExecReload: kill -HUP，热重载上面那几项
+systemctl status okrp
+journalctl -u okrp -f
+```
+
+`okrp.service` 默认 `User=okrp`、`ProtectSystem=strict`、`ReadWritePaths=/run/okrp /var/log/okrp`，因此这两个目录要提前建好并 `chown okrp:okrp`。`okrp-client.service` 用 `--dir ${OKRP_CONF}` 批量加载目录下所有 `.okr`；只有一份配置时把 `ExecStart` 改成 `cli -c /etc/okrp/ssh.okr`。
+
+**热重载覆盖范围**：`ip_whitelist`、`crypto_enable`、`crypto_required`、`mux_enable`、`log_level`。改 `bind_addr`/`control_port` 这类监听参数必须 restart，reload 不会动它们（避免已建立的隧道断开）。若新配置写错，reload 只打一条 WARNING 并保留旧配置，服务不中断。
 
 ## 对称 NAT 验证（阶段 5 补做）
 

@@ -1,0 +1,149 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          okrp
+# Required-Start:    $network $local_fs $remote_fs
+# Required-Stop:     $network $local_fs $remote_fs
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: okrp reverse proxy (srv 或 cli)
+# Description:       okrp 隧道服务端/客户端。本脚本同时兼容 SysV init、
+#                    Debian/Ubuntu 的 /etc/init.d、Slackware 的 /etc/rc.d/rc.okrp。
+### END INIT INFO
+
+NAME=okrp
+CONF=${OKRP_SERVICE_CONF:-/etc/okrp/service.conf}
+
+if [ -r "$CONF" ]; then
+    . "$CONF"
+fi
+
+BIN=${OKRP_BIN:-/usr/bin/okrp}
+ROLE=${OKRP_ROLE:-srv}
+CONFIG=${OKRP_CONF:-/etc/okrp/server.ini}
+KEY=${OKRP_KEY:-}
+ARGS=${OKRP_ARGS:-}
+PIDFILE=${PIDFILE:-/var/run/okrp.pid}
+LOGFILE=${LOGFILE:-/var/log/okrp.log}
+RUNAS=${OKRP_USER:-}
+WAIT=${OKRP_STOP_WAIT:-10}
+
+CMD="$BIN $ROLE"
+case "$ROLE" in
+    srv) CMD="$CMD -c $CONFIG" ;;
+    cli)
+        case "$CONFIG" in
+            *.okr) CMD="$CMD -c $CONFIG" ;;
+            *)     CMD="$CMD --dir $CONFIG" ;;
+        esac
+        ;;
+    *) echo "service.conf 里 OKRP_ROLE 只能是 srv 或 cli（现在是 $ROLE）" >&2; exit 2 ;;
+esac
+[ -n "$KEY" ] && CMD="$CMD --key $KEY"
+[ -n "$ARGS" ] && CMD="$CMD $ARGS"
+
+pid_of() {
+    [ -r "$PIDFILE" ] || return 1
+    cat "$PIDFILE" 2>/dev/null
+}
+
+is_running() {
+    p=$(pid_of) || return 1
+    [ -n "$p" ] || return 1
+    [ -d "/proc/$p" ] || return 1
+    # 防止 pid 回收后误判：确认命令行确实是 okrp
+    if [ -r "/proc/$p/cmdline" ]; then
+        tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q "okrp" || return 1
+    fi
+    PID=$p
+    return 0
+}
+
+start() {
+    if is_running; then
+        echo "$NAME 已在运行 (pid $PID)"
+        return 0
+    fi
+    rm -f "$PIDFILE"
+    mkdir -p "$(dirname "$PIDFILE")" 2>/dev/null
+    if [ -n "$LOGFILE" ]; then
+        mkdir -p "$(dirname "$LOGFILE")" 2>/dev/null
+    fi
+
+    # 由子进程自己写 pid 文件：$$ 在 exec 前等于它的 pid，exec 后 pid 不变，
+    # 这样 pid 文件必然指向真正的 okrp 进程。
+    LAUNCH="echo \$\$ >$PIDFILE; exec $CMD >>${LOGFILE:-/dev/null} 2>&1"
+    if [ -n "$RUNAS" ] && [ "$(id -u)" = 0 ]; then
+        setsid su -s /bin/sh -c "$LAUNCH" "$RUNAS" </dev/null >/dev/null 2>&1 &
+    else
+        setsid /bin/sh -c "$LAUNCH" </dev/null >/dev/null 2>&1 &
+    fi
+
+    i=0
+    while [ $i -lt 20 ]; do
+        if is_running; then
+            echo "$NAME 已启动 (pid $PID)"
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "$NAME 启动失败，请看 ${LOGFILE:-服务日志}" >&2
+    return 1
+}
+
+stop() {
+    if ! is_running; then
+        echo "$NAME 未运行"
+        rm -f "$PIDFILE"
+        return 0
+    fi
+    p=$PID
+    kill -TERM "$p" 2>/dev/null
+    i=0
+    while [ $i -lt "$WAIT" ]; do
+        [ -d "/proc/$p" ] || break
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ -d "/proc/$p" ]; then
+        echo "$NAME 未在 ${WAIT}s 内退出，强制结束"
+        kill -KILL "$p" 2>/dev/null
+        sleep 1
+    fi
+    rm -f "$PIDFILE"
+    echo "$NAME 已停止"
+    return 0
+}
+
+status() {
+    if is_running; then
+        echo "$NAME 运行中 (pid $PID, 角色 $ROLE)"
+        return 0
+    fi
+    echo "$NAME 未运行"
+    return 3
+}
+
+reload() {
+    if ! is_running; then
+        echo "$NAME 未运行"
+        return 3
+    fi
+    if [ "$ROLE" != "srv" ]; then
+        echo "cli 不支持热重载，请 restart"
+        return 2
+    fi
+    kill -HUP "$PID" 2>/dev/null && echo "$NAME 已发送 SIGHUP（重载白名单/加密/复用/日志级别）"
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop; sleep 1; start ;;
+    reload|force-reload) reload ;;
+    status) status ;;
+    *)
+        echo "用法: $0 {start|stop|restart|reload|status}"
+        exit 2
+        ;;
+esac

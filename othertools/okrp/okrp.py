@@ -38,7 +38,7 @@ def cmd_srv(args):
         return 2
     setup_log(cfg.get('log_level', 'info'),
               fmt=cfg.get('log_format', 'text')).info('okrp srv %s 启动', VERSION)
-    srv = Server(cfg, key)
+    srv = Server(cfg, key, conf_path=args.conf)
     p2p = getattr(args, 'p2p_port', 0) or int(cfg.get('p2p_port', 0) or 0)
     if p2p:
         srv.p2p_listen(p2p)

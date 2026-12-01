@@ -1,17 +1,37 @@
 [Unit]
-Description=okrp reverse proxy
+Description=okrp reverse proxy (srv)
+Documentation=file:/usr/share/doc/okrp/README.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-# 服务端：
-ExecStart=/usr/bin/okrp srv -c /etc/okrp/server.ini
-# 客户端改为：
-# ExecStart=/usr/bin/okrp cli --dir /etc/okrp
+# 与 /etc/rc.d/rc.okrp 共用同一份配置；缺失时用下面的默认值
+EnvironmentFile=-/etc/okrp/service.conf
+Environment=OKRP_ROLE=srv
+Environment=OKRP_CONF=/etc/okrp/server.ini
+
+# 建议用独立用户：useradd -r -s /sbin/nologin okrp
+# 若私钥在 /home/okrp/.ssh 下，ProtectHome=read-only 仍可读取
+User=okrp
+Group=okrp
+WorkingDirectory=/
+
+ExecStart=/usr/bin/okrp srv -c ${OKRP_CONF} $OKRP_ARGS
+# srv 支持 SIGHUP：重载 ip_whitelist / crypto_enable / crypto_required / mux_enable / log_level
+ExecReload=/bin/kill -HUP $MAINPID
+
 Restart=on-failure
-RestartSec=5
+RestartSec=3
+TimeoutStopSec=15
+KillSignal=SIGTERM
 LimitNOFILE=65535
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/okrp /var/log/okrp
 
 [Install]
 WantedBy=multi-user.target
