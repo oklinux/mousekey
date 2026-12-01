@@ -123,17 +123,11 @@ class Server(object):
                 ep = active.get(cdev)
                 if ep is None:
                     ep = SmallEndpoint(node, peers, dev, cdev, log=log)
-                    ep.buf.extend(payload or b'')
-                    ep.last_rx = time.time()
                     active[cdev] = ep
                     log.info('DHT 小流量会话接入 设备=%s', cdev)
                     threading.Thread(target=self._handle, args=(ep, (cdev, 0)),
                                      daemon=True).start()
-                else:
-                    with ep.lock:
-                        if len(ep.buf) < 4 * 1024 * 1024:
-                            ep.buf.extend(payload or b'')
-                    ep.last_rx = time.time()
+                ep._deliver(payload, seq)   # 按 seq 重排，乱序包先缓存
             time.sleep(0.02)
 
     def serve_forever(self):

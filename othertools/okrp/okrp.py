@@ -13,7 +13,7 @@ import time
 from okrp_common import (fingerprint, load_okr, load_privkey, load_server_ini,
                          parse_openssh_pub, setup_log)
 
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 DEFAULT_KEY = os.path.expanduser('~/.ssh/id_ed25519')
 DEFAULT_SRV = '/etc/okrp/server.ini'
 
