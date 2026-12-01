@@ -348,7 +348,9 @@ def cmd_tcpstun(args):
     from okrp_tcpstun import serve_relay
     serve_relay(args.port, log=lambda m: print(m, flush=True), host=args.host,
                 dht_port=getattr(args, 'dht_port', 0),
-                dht_key=getattr(args, 'dht_key', ''))
+                dht_key=getattr(args, 'dht_key', ''),
+                publish_dev=getattr(args, 'publish_dev', ''),
+                publish_addr=getattr(args, 'publish_addr', ''))
     print('TCP relay 已启动，Ctrl-C 退出')
     try:
         while True:
@@ -517,6 +519,10 @@ def main(argv=None):
     ts.add_argument('--dht-port', type=int, default=0,
                     help='同进程再起一个 DHT 引导节点，客户端只需配 relay 即可')
     ts.add_argument('--dht-key', default='', help='DHT 节点私钥，--dht-port 时需要')
+    ts.add_argument('--publish-dev', default='',
+                    help='把自己的地址发布成这个设备名，端点可用设备名代替 IP')
+    ts.add_argument('--publish-addr', default='',
+                    help='发布用的地址，留空自动取本机出口 IP')
     ts.set_defaults(func=cmd_tcpstun)
 
     st = sub.add_parser('status', help='查看隧道状态')

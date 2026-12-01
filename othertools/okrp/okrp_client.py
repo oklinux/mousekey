@@ -192,6 +192,10 @@ class Tunnel(object):
         except Exception:
             self.p2p_ports = [int(p2p_port)] if p2p_port else []
         self.transport = transport
+        self.relay_hint = ''      # 服务端下发的 relay 地址（可以是设备名）
+        self.dht_hint = ''        # 服务端下发的 DHT 引导列表
+        self.remote_dev = str(link.get('dev') or '')
+        self._puncher = None
         self.link_type = 'tcp'
         self.listen_sock = None
         self.state = 'init'
@@ -211,6 +215,24 @@ class Tunnel(object):
         self.streams = 0
         self.last_error = ''
 
+    def _punch_sock(self):
+        if self._puncher is None:
+            from okrp_tcpstun import PunchChannel
+            r = self.relay_hint.replace(' ', '').split(':')
+            boot = []
+            for item in (self.dht_hint or '').replace(' ', '').split(','):
+                if ':' in item:
+                    h, p = item.rsplit(':', 1)
+                    boot.append((h, int(p)))
+            # relay 写成设备名时，boot 由服务端下发
+            relay = (r[0], int(r[1])) if len(r) >= 2 else self.relay_hint
+            self._puncher = PunchChannel(self.seed, self.pub, boot,
+                                         socket.gethostname(), relay, log=self.log)
+            self.log.info('按服务端下发的 relay 建立打洞通道 本地端口 %d → 公网 %s:%d',
+                          self._puncher.lport, self._puncher.mapping[0],
+                          self._puncher.mapping[1])
+        return self._puncher.attempt(self.remote_dev)
+
     # ---- 建一条到服务端的隧道连接
     def connect_backend(self):
         host, port = self.addr
@@ -220,6 +242,12 @@ class Tunnel(object):
             sock.settimeout(self.timeout)
             return self._handshake(sock)
         self.log.debug('connect_backend p2p_ports=%r transport=%r', self.p2p_ports, self.transport)
+        # 没自己配 tcp_relay，但服务端握手时下发过：优先试着打洞直连
+        if self.relay_hint:
+            try:
+                return self._handshake(self._punch_sock())
+            except Exception as e:
+                self.log.debug('按服务端下发的 relay 打洞未成: %s', e)
         if self.p2p_ports:
             from okrp_punch import connect as p2p_connect
             sock, kind = p2p_connect(host, self.p2p_ports, timeout=self.timeout,
@@ -273,6 +301,12 @@ class Tunnel(object):
             sock.close()
             raise ValueError('本地要求加密，但服务端未启用')
         self.mux_ok = bool(ack.get('mux')) and self.mux
+        relay = ack.get('relay') or ''
+        if relay and not self.relay_hint:
+            self.relay_hint = str(relay)
+            self.dht_hint = str(ack.get('dht') or '')
+            self.log.info('服务端下发 relay=%s dht=%s（下次重连优先打洞）',
+                          self.relay_hint, self.dht_hint or '-')
         sock.settimeout(None)
         return Link(sock, cipher)
 

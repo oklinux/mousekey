@@ -203,7 +203,7 @@ class Server(object):
             except Exception:
                 pass
 
-    def serve_tcp_punch(self, peers, dev, relay_host, relay_port, interval=3.0):
+    def serve_tcp_punch(self, peers, dev, relay, interval=3.0):
         """TCP 打洞：连 relay 拿到自己的 TCP 映射，通告出去，同时与对端
         发起同时打开，接住的连接交给正常握手流程。
 
@@ -212,8 +212,7 @@ class Server(object):
         为一条无人发起的新四元组开口子。
         """
         from okrp_tcpstun import PunchChannel, punch
-        ch = PunchChannel(self.seed, self.pub, peers, dev,
-                          (relay_host, relay_port), log=self.log)
+        ch = PunchChannel(self.seed, self.pub, peers, dev, relay, log=self.log)
         self.log.info('TCP 打洞就绪 本地端口 %d 公网映射 %s:%d（设备 %s）',
                       ch.lport, ch.mapping[0], ch.mapping[1], dev)
         recent = {}
@@ -403,20 +402,16 @@ class Server(object):
         if self.cfg.get('status_addr'):
             threading.Thread(target=self._status_http, daemon=True).start()
         if self.tcp_relay:
-            _r = self.tcp_relay.replace(' ', '').split(':')
+            # tcp_relay 可以是 host:port，也可以是 DHT 里的设备名
             _boot = [x.strip() for x in str(self.cfg.get('dht_bootstrap', '')).split(',') if x.strip()]
             _powers = []
             for it in _boot:
                 if ':' in it:
                     h, p = it.rsplit(':', 1)
                     _powers.append((h, int(p)))
-            if len(_r) >= 2:
-                # dht_bootstrap 可以为空：relay 应答里会带它自己的 DHT 引导地址
-                threading.Thread(target=self.serve_tcp_punch,
-                                 args=(_powers, self.cfg.get('dev') or socket.gethostname(),
-                                       _r[0], int(_r[1])), daemon=True).start()
-            else:
-                self.log.warning('tcp_relay 格式应为 host:port，TCP 打洞未启用')
+            threading.Thread(target=self.serve_tcp_punch,
+                             args=(_powers, self.cfg.get('dev') or socket.gethostname(),
+                                   self.tcp_relay), daemon=True).start()
         # 每 5 秒回收一次空闲状态
         for s in socks:
             t = threading.Thread(target=self._accept_loop, args=(s,), daemon=True)
@@ -510,7 +505,11 @@ class Server(object):
                                 and hello.get('crypto')) else 0,
                'mux': 1 if self.cfg.get('mux_enable', True) else 0,
                'sig': base64.b64encode(sig).decode(),
-               'dht_small': bool(self.cfg.get('dht_allow_small_traffic'))}
+               'dht_small': bool(self.cfg.get('dht_allow_small_traffic')),
+               # 提示客户端去哪里做 TCP 映射发现；客户端没自己配 tcp_relay 时用它。
+               # 不在签名范围内，只作引导，客户端配了自己的就以自己的为准。
+               'relay': self.tcp_relay,
+               'dht': str(self.cfg.get('dht_bootstrap') or '')}
         send_frame(conn, T_HELLO_ACK, jdump(ack))
         cipher = None
         if ack['crypto']:

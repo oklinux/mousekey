@@ -83,7 +83,20 @@ def _relay_conn(conn, addr, log, dht_addr=None):
             pass
 
 
-def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None):
+def _outbound_ip():
+    """取本机对外地址（UDP connect 不会真的发包，只让内核选路由）。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return ''
+
+
+def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None,
+                publish_dev='', publish_addr=''):
     """公网侧：告诉每个接入者它在这里被看到的 TCP 地址，并保持连接。
 
     给了 dht_port 就在同一进程里再起一个 DHT 引导节点，并在应答里带上它的
@@ -100,6 +113,22 @@ def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None):
         dht_addr = (host, int(dht_port))
         if log:
             log('DHT 引导节点同进程启动 %s:%d' % (host, int(dht_port)))
+        if publish_dev:
+            # relay 把自己的地址发布成一条 DHT 记录，端点只需记设备名，
+            # 换 IP 不用改任何配置
+            def pub_loop():
+                while True:
+                    addr = publish_addr or _outbound_ip()
+                    if addr:
+                        try:
+                            node.publish(publish_dev, [addr], int(port), ttl=1800)
+                            if log:
+                                log('已发布 relay 记录 %s → %s:%d' % (publish_dev, addr, int(port)))
+                        except Exception as e:
+                            if log:
+                                log('发布 relay 记录失败: %s' % e)
+                    time.sleep(600)
+            threading.Thread(target=pub_loop, daemon=True).start()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     _reuse_addr(srv)
     srv.bind((host, int(port)))
@@ -286,7 +315,15 @@ class PunchChannel(object):
             self._emit = log.info
         else:
             self._emit = log
-        self.keep, self.mapping, relay_dht = discover(relay[0], int(relay[1]))
+        # 节点先建：relay 写成设备名时要靠它来解析
+        self.node = dht_node or DHTNode(pub, seed, bind='::', log=log)
+        if dht_node is None:
+            threading.Thread(target=self.node.serve_forever, daemon=True).start()
+        if self.boot:
+            self.node.bootstrap(self.boot)
+
+        relay_host, relay_port = self._resolve_relay(relay)
+        self.keep, self.mapping, relay_dht = discover(relay_host, int(relay_port))
         self.lport = self.keep.getsockname()[1]
         self._emit('TCP 映射发现 本地端口 %d → 公网 %s:%d'
                    % (self.lport, self.mapping[0], self.mapping[1]))
@@ -294,11 +331,34 @@ class PunchChannel(object):
         if auto_dht and not self.boot and relay_dht:
             self.boot = [relay_dht]
             self._emit('DHT 引导点取自 relay: %s:%d' % relay_dht)
-        self.node = dht_node or DHTNode(pub, seed, bind='::', log=log)
-        if dht_node is None:
-            threading.Thread(target=self.node.serve_forever, daemon=True).start()
-        if self.boot:
-            self.node.bootstrap(self.boot)
+            try:
+                self.node.bootstrap(self.boot)
+            except Exception:
+                pass
+
+    def _resolve_relay(self, relay, relay_dht_hint=None):
+        """relay 可以是 host:port，也可以是 DHT 里的设备名。
+
+        写设备名时地址不落配置，换 IP 只要重新 publish 一条记录，所有端点
+        下次启动自动跟到新地址。
+        """
+        if isinstance(relay, (list, tuple)):
+            return str(relay[0]), int(relay[1])
+        text = str(relay).replace(' ', '')
+        if ':' in text:
+            h, p = text.rsplit(':', 1)
+            return h, int(p)
+        if not self.boot:
+            raise ValueError('relay 写成设备名 %r 时必须有 DHT 引导节点' % text)
+        recs = self.node.lookup(text)
+        if not recs:
+            raise ValueError('DHT 里没有 relay 设备 %r' % text)
+        rec = recs[0]
+        addrs = rec.get('addrs') or []
+        if not addrs:
+            raise ValueError('relay 设备 %r 的记录里没有地址' % text)
+        self._emit('relay 设备 %s 解析到 %s:%s' % (text, addrs[0], rec.get('port')))
+        return str(addrs[0]), int(rec.get('port') or 0)
 
     def key_for(self, dev):
         return str(dev) + ':tcp'
