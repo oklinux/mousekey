@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""okrp cli：加载隧道配置，本地监听并转发到远端。"""
+
+import base64
+import json
+import os
+import socket
+import threading
+import time
+
+from okrp_common import (T_CLOSE, T_DATA, T_HELLO, T_HELLO_ACK, T_OPEN,
+                         T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG,
+                         ed25519_sign, ed25519_verify, fingerprint, jdump,
+                         jload, load_okr, load_privkey, recv_frame, send_frame,
+                         setup_log)
+
+MAX_CHUNK = 65536
+STATE_DIR = '/run/okrp'
+
+
+class Tunnel(object):
+    def __init__(self, conf, link_name, link, key_seed, key_pub, addr,
+                 log, timeout=20):
+        self.conf = conf
+        self.link_name = link_name
+        self.link = link
+        self.seed = key_seed
+        self.pub = key_pub
+        self.addr = addr
+        self.log = log
+        self.timeout = timeout
+        self.expect_fp = None
+        if link.get('sshkey'):
+            from okrp_common import parse_openssh_pub
+            self.expect_fp = fingerprint(parse_openssh_pub(link['sshkey'])[1])
+        self.listen_sock = None
+        self.state = 'init'
+        self.conns = 0
+
+    # ---- 建一条到服务端的隧道连接
+    def connect_backend(self):
+        host, port = self.addr
+        sock = socket.create_connection((host, port), self.timeout)
+        sock.settimeout(self.timeout)
+        nonce = os.urandom(16)
+        ts = int(time.time())
+        msg = b'okrp-hello' + self.pub + nonce + str(ts).encode()
+        hello = {'v': 1, 'dev': socket.gethostname(), 'link': self.link_name,
+                 'pub': base64.b64encode(self.pub).decode(),
+                 'nonce': base64.b64encode(nonce).decode(), 'ts': ts,
+                 'sig': base64.b64encode(ed25519_sign(self.seed, msg)).decode()}
+        send_frame(sock, T_HELLO, jdump(hello))
+        ftype, payload = recv_frame(sock)
+        if ftype != T_HELLO_ACK:
+            sock.close()
+            raise ValueError('服务端没有正确应答')
+        ack = jload(payload)
+        spub = base64.b64decode(ack['pub'])
+        snonce = base64.b64decode(ack['nonce'])
+        sts = str(ack['ts']).encode()
+        if not ed25519_verify(spub, b'okrp-ack' + spub + snonce + sts,
+                              base64.b64decode(ack['sig'])):
+            sock.close()
+            raise ValueError('服务端签名校验失败')
+        fp = fingerprint(spub)
+        if self.expect_fp and fp != self.expect_fp:
+            sock.close()
+            raise ValueError('服务端指纹不匹配: %s != %s' % (fp, self.expect_fp))
+        sock.settimeout(None)
+        return sock
+
+    def open_tunnel(self, sock, lport):
+        send_frame(sock, T_OPEN, jdump({'lport': lport}))
+        while True:
+            ftype, payload = recv_frame(sock)
+            if ftype is None:
+                raise ValueError('连接被关闭')
+            if ftype == T_PING:
+                send_frame(sock, T_PONG, b'')
+                continue
+            if ftype == T_OPEN_OK:
+                return True
+            if ftype == T_OPEN_FAIL:
+                raise ValueError('目标端口不可达: %s' % jload(payload).get('why'))
+
+    def handle_local(self, local, lport):
+        sock = None
+        try:
+            last = None
+            for attempt in range(3):
+                try:
+                    sock = self.connect_backend()
+                    self.open_tunnel(sock, lport)
+                    break
+                except Exception as e:
+                    last = e
+                    if sock:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        sock = None
+                    time.sleep(1 + attempt)
+            if sock is None:
+                raise last or ValueError('连接失败')
+            self.state = 'connected'
+            self.conns += 1
+        except Exception as e:
+            self.log.warning('%s 隧道失败: %s', self.conf['name'], e)
+            self.state = 'failed'
+            try:
+                local.close()
+            except Exception:
+                pass
+            if sock:
+                sock.close()
+            return
+
+        dead = threading.Event()
+        send_lock = threading.Lock()
+
+        def up():            # 本地 -> 远端
+            try:
+                while not dead.is_set():
+                    d = local.recv(MAX_CHUNK)
+                    if not d:
+                        break
+                    with send_lock:
+                        send_frame(sock, T_DATA, d)
+            except Exception:
+                pass
+            finally:
+                dead.set()
+                with send_lock:
+                    try:
+                        send_frame(sock, T_CLOSE, b'')
+                    except Exception:
+                        pass
+
+        def down():          # 远端 -> 本地
+            try:
+                while not dead.is_set():
+                    ftype, payload = recv_frame(sock)
+                    if ftype is None:
+                        break
+                    if ftype == T_DATA:
+                        local.sendall(payload)
+                    elif ftype == T_PING:
+                        with send_lock:
+                            send_frame(sock, T_PONG, b'')
+                    elif ftype in (T_CLOSE,):
+                        break
+            except Exception:
+                pass
+            finally:
+                dead.set()
+                try:
+                    local.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=up, daemon=True).start()
+        threading.Thread(target=down, daemon=True).start()
+
+    def listen_loop(self):
+        fam = socket.AF_INET6
+        s = socket.socket(fam, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            s.bind(('::', self.conf['fport']))
+        except OSError:
+            s.close()
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', self.conf['fport']))
+        s.listen(32)
+        self.listen_sock = s
+        self.state = 'listening'
+        self.log.info('本地监听 :%d -> %s 的 %d 端口 (%s)',
+                      self.conf['fport'], self.link_name, self.conf['lport'],
+                      self.state)
+        while True:
+            try:
+                local, addr = s.accept()
+            except OSError:
+                return
+            self.log.info('本地连接 %s:%d 进入 %s', addr[0], addr[1], self.conf['name'])
+            threading.Thread(target=self.handle_local,
+                             args=(local, self.conf['lport']), daemon=True).start()
+
+
+def run(confs, addr, key_path, threads_each=0):
+    log = setup_log('info')
+    seed, pub = load_privkey(key_path)
+    log.info('本机设备 %s 公钥指纹 %s', socket.gethostname(), fingerprint(pub))
+    tunnels = []
+    for conf in confs:
+        link_name, link = conf['link']
+        for p in conf['ports']:
+            if not p['fport']:
+                continue
+            t = Tunnel(p, link_name, link, seed, pub, addr, log)
+            tunnels.append(t)
+            threading.Thread(target=t.listen_loop, daemon=True).start()
+        if not conf['ports']:
+            log.warning('%s 没有 [port] 段', conf.get('path'))
+    write_state(tunnels)
+    try:
+        while True:
+            time.sleep(3)
+            write_state(tunnels)
+    except KeyboardInterrupt:
+        pass
+
+
+def write_state(tunnels):
+    try:
+        d = STATE_DIR
+        try:
+            if not os.path.isdir(d):
+                os.makedirs(d, 0o700)
+        except OSError:
+            d = os.path.expanduser('~/.okrp')
+            if not os.path.isdir(d):
+                os.makedirs(d, 0o700)
+        data = {'pid': os.getpid(), 'ts': int(time.time()),
+                'tunnels': [{'name': t.conf['name'], 'fport': t.conf['fport'],
+                             'lport': t.conf['lport'], 'link': t.link_name,
+                             'state': t.state, 'conns': t.conns,
+                             'local': t.addr[0] + ':' + str(t.addr[1])} for t in tunnels]}
+        tmp = os.path.join(d, '.state.tmp')
+        with open(tmp, 'w') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, os.path.join(d, 'state.json'))
+    except Exception:
+        pass

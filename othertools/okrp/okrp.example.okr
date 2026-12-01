@@ -1,0 +1,14 @@
+# 发起方隧道配置：放 /etc/okrp/xxx.okr，权限 0600
+; 一份配置里可以有多个 [port] 段，每个段对应一条本地转发
+[port]
+name:ssh
+fport:10022
+lport:22
+
+[link]
+name:g9
+# 服务端地址（阶段 1 必填；阶段 2 起可由 DHT lookup 生成）
+addr:g9.example.com:7000
+# 远端设备公钥，用于校验对端指纹
+sshkey:ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
+passwordmd5:

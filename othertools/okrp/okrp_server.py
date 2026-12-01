@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""okrp srv：直连接入监听，公钥验签，端口转发。"""
+
+import base64
+import os
+import socket
+import struct
+import threading
+import time
+
+from okrp_common import (T_CLOSE, T_DATA, T_HELLO, T_HELLO_ACK, T_OPEN,
+                         T_OPEN_FAIL, T_OPEN_OK, T_PING, T_PONG,
+                         ed25519_sign, ed25519_verify, fingerprint, jdump,
+                         jload, load_privkey, pack_frame, recv_frame,
+                         send_frame, setup_log)
+
+MAX_CHUNK = 65536
+
+
+class Server(object):
+    def __init__(self, cfg, key_path, log=None):
+        self.cfg = cfg
+        self.log = log or setup_log(cfg.get('log_level', 'info'))
+        self.seed, self.pub = load_privkey(key_path)
+        self.log.info('服务端公钥指纹 %s', fingerprint(self.pub))
+        self.whitelist = [x.strip() for x in cfg.get('ip_whitelist', '').split(',')
+                          if x.strip()]
+        self.sock = None
+        self.threads = []
+        self.tunnels = {}
+        self.lock = threading.Lock()
+
+    def listen(self):
+        addrs = [a.strip() for a in self.cfg['bind_addr'].split(',') if a.strip()]
+        socks = []
+        port = self.cfg['control_port']
+        for a in addrs:
+            fam = socket.AF_INET6 if ':' in a else socket.AF_INET
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if fam == socket.AF_INET6:
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            try:
+                s.bind((a, port))
+                s.listen(64)
+                socks.append(s)
+                self.log.info('监听 %s:%d', a, port)
+            except OSError as e:
+                self.log.warning('绑定 %s:%d 失败: %s', a, port, e)
+                s.close()
+        if not socks:
+            raise SystemExit('没有可用的监听地址')
+        return socks
+
+    def serve_forever(self):
+        socks = self.listen()
+        # 每 5 秒回收一次空闲状态
+        for s in socks:
+            t = threading.Thread(target=self._accept_loop, args=(s,), daemon=True)
+            t.start()
+            self.threads.append(t)
+        try:
+            while True:
+                time.sleep(5)
+        except KeyboardInterrupt:
+            pass
+
+    def _accept_loop(self, lsock):
+        while True:
+            try:
+                conn, addr = lsock.accept()
+            except OSError:
+                return
+            if not self._allowed(addr[0]):
+                self.log.warning('拒绝不在白名单的地址 %s', addr[0])
+                conn.close()
+                continue
+            threading.Thread(target=self._handle, args=(conn, addr), daemon=True).start()
+
+    def _allowed(self, ip):
+        if not self.whitelist:
+            return True
+        try:
+            ipaddr = socket.inet_pton(socket.AF_INET6 if ':' in ip else socket.AF_INET, ip)
+        except OSError:
+            return False
+        for item in self.whitelist:
+            try:
+                net, _, bits = item.partition('/')
+                bits = int(bits) if bits else (128 if ':' in net else 32)
+                import ipaddress
+                if ipaddress.ip_network(item, strict=False).network_address == 0:
+                    pass
+                if ipaddress.ip_address(ip) in ipaddress.ip_network(item, strict=False):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _handle(self, conn, addr):
+        self.log.info('接入 %s:%d', addr[0], addr[1])
+        try:
+            conn.settimeout(None)
+            ftype, payload = recv_frame(conn)
+            if ftype != T_HELLO:
+                conn.close()
+                return
+            hello = jload(payload)
+            if hello.get('v') != 1:
+                conn.close()
+                return
+            pub = base64.b64decode(hello['pub'])
+            nonce = base64.b64decode(hello['nonce'])
+            ts = hello.get('ts', 0)
+            if abs(time.time() - ts) > 300:
+                self.log.warning('握手时间戳偏差过大: %s', ts)
+            msg = b'okrp-hello' + pub + nonce + str(ts).encode()
+            if not ed25519_verify(pub, msg, base64.b64decode(hello['sig'])):
+                self.log.warning('客户端签名校验失败 %s', addr[0])
+                conn.close()
+                return
+            self.log.info('客户端 %s 设备=%s 指纹=%s', addr[0], hello.get('dev'),
+                          fingerprint(pub))
+            snonce = os.urandom(16)
+            sts = int(time.time())
+            sig = ed25519_sign(self.seed, b'okrp-ack' + self.pub + snonce + str(sts).encode())
+            ack = {'v': 1, 'pub': base64.b64encode(self.pub).decode(),
+                   'nonce': base64.b64encode(snonce).decode(), 'ts': sts,
+                   'sig': base64.b64encode(sig).decode(),
+                   'dht_small': bool(self.cfg.get('dht_allow_small_traffic'))}
+            send_frame(conn, T_HELLO_ACK, jdump(ack))
+            self._session(conn, hello.get('dev', ''))
+        except Exception as e:
+            self.log.warning('连接 %s 出错: %s', addr[0], e)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _session(self, conn, dev, send_lock=None):
+        target = None
+        send_lock = send_lock or threading.Lock()
+        dead = threading.Event()
+
+        def heartbeat():
+            while not dead.is_set():
+                time.sleep(15)
+                if dead.is_set():
+                    return
+                try:
+                    with send_lock:
+                        send_frame(conn, T_PING, b'')
+                except Exception:
+                    dead.set()
+                    return
+
+        def pump(src):
+            try:
+                while not dead.is_set():
+                    data = src.recv(MAX_CHUNK)
+                    if not data:
+                        break
+                    with send_lock:
+                        send_frame(conn, T_DATA, data)
+            except Exception:
+                pass
+            finally:
+                dead.set()
+                with send_lock:
+                    try:
+                        send_frame(conn, T_CLOSE, b'')
+                    except Exception:
+                        pass
+
+        threading.Thread(target=heartbeat, daemon=True).start()
+        try:
+            while not dead.is_set():
+                ftype, payload = recv_frame(conn)
+                if ftype is None:
+                    break
+                if ftype == T_PING:
+                    with send_lock:
+                        send_frame(conn, T_PONG, b'')
+                elif ftype == T_OPEN:
+                    req = jload(payload)
+                    lport = int(req.get('lport', 0))
+                    host = req.get('host') or '127.0.0.1'
+                    if not lport:
+                        with send_lock:
+                            send_frame(conn, T_OPEN_FAIL, jdump({'why': 'no lport'}))
+                        continue
+                    try:
+                        target = socket.create_connection((host, lport), 10)
+                        target.settimeout(None)
+                    except Exception as e:
+                        self.log.warning('连接目标 %s:%d 失败: %s', host, lport, e)
+                        with send_lock:
+                            send_frame(conn, T_OPEN_FAIL, jdump({'why': str(e)}))
+                        continue
+                    with send_lock:
+                        send_frame(conn, T_OPEN_OK, jdump({'lport': lport}))
+                    self.log.info('隧道建立 %s -> %s:%d', dev, host, lport)
+                    threading.Thread(target=pump, args=(target,), daemon=True).start()
+                elif ftype == T_DATA:
+                    if target:
+                        try:
+                            target.sendall(payload)
+                        except Exception:
+                            break
+                elif ftype == T_CLOSE:
+                    break
+                elif ftype in (T_HELLO_ACK, T_OPEN_OK, T_OPEN_FAIL):
+                    continue
+        finally:
+            dead.set()
+            if target:
+                try:
+                    target.close()
+                except Exception:
+                    pass

@@ -1,0 +1,34 @@
+# okrp（ok reverse proxy）
+
+单程序反向代理：`srv` 监听接入，`cli` 把本地端口转发到远端内网端口。纯 Python 标准库，无第三方依赖。
+
+## 当前进度
+
+- 阶段 1（基础骨架）已实现：TCP 隧道、端口转发、Ed25519 握手验签（双方签 nonce，客户端还比对标配指纹）、`.okr` 配置解析、心跳保活、断线重试、`status` 状态文件、`keyinfo`。
+- 阶段 2（DHT publish/lookup）未实现，`okrp publish/lookup` 会直接说明未实现。
+- 阶段 3（IPv4 P2P 打洞）、阶段 4（DHT 小流量通道）、阶段 5（加密与多隧道加固）未实现。
+
+## 用法
+
+```bash
+okrp srv -c /etc/okrp/server.ini          # 服务端
+okrp cli -c /etc/okrp/ssh.okr             # 单份配置
+okrp cli --dir /etc/okrp                  # 批量加载 *.okr
+okrp status                               # 查看隧道状态
+okrp keyinfo                              # 本机公钥与指纹
+```
+
+`.okr` 里 `[link] addr` 是服务端地址（阶段 1 必须显式写；阶段 2 起可由 DHT 生成）。`sshkey` 填远端设备公钥，客户端握手时比对指纹，防中间人和 DHT 投毒。
+
+## 安全
+
+- 双方各用 SSH Ed25519 私钥对 nonce 签名，公钥验签；私钥不上传。
+- 服务端可配 `ip_whitelist`，支持单 IP 和 CIDR。
+- 纯标准库实现 Ed25519（已通过 RFC 8032 向量校验），兼容 openssh-key-v1 未加密私钥。
+
+## 已知限制
+
+- 只支持 ssh-ed25519 密钥，且私钥不能带密码。
+- 每条本地连接都会新建一条到服务端的握手连接（未做多路复用）。
+- 未实现 UDP 转发、限速、流量统计。
+- eD2K 之外的部分与 okwebview 无关，本工具不依赖 okddns 或云中转。
