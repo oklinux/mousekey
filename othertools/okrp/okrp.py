@@ -200,9 +200,7 @@ def cmd_cli(args):
         if not boot:
             _cfg = load_server_ini(DEFAULT_SRV)
             boot = _parse_peers(str(_cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
-        if not boot:
-            print('--tcp-relay 需要 --bootstrap 或配置里的 dht，用于交换 TCP 映射', file=sys.stderr)
-            return 2
+        # boot 可以为空：relay 应答里会带 DHT 引导地址
         from okrp_tcpstun import PunchChannel
         seed, pub = load_privkey(key)
         _r = tcp_relay.replace(' ', '').split(':')
@@ -348,7 +346,9 @@ def cmd_dhtd(args):
 def cmd_tcpstun(args):
     import time as _t
     from okrp_tcpstun import serve_relay
-    serve_relay(args.port, log=lambda m: print(m, flush=True), host=args.host)
+    serve_relay(args.port, log=lambda m: print(m, flush=True), host=args.host,
+                dht_port=getattr(args, 'dht_port', 0),
+                dht_key=getattr(args, 'dht_key', ''))
     print('TCP relay 已启动，Ctrl-C 退出')
     try:
         while True:
@@ -514,6 +514,9 @@ def main(argv=None):
     ts = sub.add_parser('tcpstun', help='TCP 映射 relay（公网机器上跑）')
     ts.add_argument('--port', type=int, default=9201)
     ts.add_argument('--host', default='0.0.0.0')
+    ts.add_argument('--dht-port', type=int, default=0,
+                    help='同进程再起一个 DHT 引导节点，客户端只需配 relay 即可')
+    ts.add_argument('--dht-key', default='', help='DHT 节点私钥，--dht-port 时需要')
     ts.set_defaults(func=cmd_tcpstun)
 
     st = sub.add_parser('status', help='查看隧道状态')

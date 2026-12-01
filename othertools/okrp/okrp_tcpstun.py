@@ -54,10 +54,13 @@ def sendline(sock, text):
 
 
 # ------------------------------------------------------------------ relay
-def _relay_conn(conn, addr, log):
+def _relay_conn(conn, addr, log, dht_addr=None):
     try:
         conn.settimeout(300.0)
-        sendline(conn, 'MY %s %d' % (addr[0], addr[1]))
+        line = 'MY %s %d' % (addr[0], addr[1])
+        if dht_addr:
+            line += ' DHT %s %d' % (dht_addr[0], dht_addr[1])
+        sendline(conn, line)
         if log:
             log('TCP relay 接入 %s:%d' % (addr[0], addr[1]))
         # 保持连接：这条连接活着，NAT 上的映射就一直有效。
@@ -80,8 +83,23 @@ def _relay_conn(conn, addr, log):
             pass
 
 
-def serve_relay(port, log=None, host='0.0.0.0'):
-    """公网侧：告诉每个接入者它在这里被看到的 TCP 地址，并保持连接。"""
+def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None):
+    """公网侧：告诉每个接入者它在这里被看到的 TCP 地址，并保持连接。
+
+    给了 dht_port 就在同一进程里再起一个 DHT 引导节点，并在应答里带上它的
+    地址——这样客户端只配一个 relay 地址就够了，不用再单独指 dht_bootstrap。
+    """
+    dht_addr = None
+    if dht_port and dht_key:
+        from okrp_dht import DHTNode
+        from okrp_common import load_privkey, setup_log
+        seed, pub = load_privkey(dht_key)
+        node = DHTNode(pub, seed, bind='0.0.0.0', port=int(dht_port),
+                       log=setup_log('warn'))
+        threading.Thread(target=node.serve_forever, daemon=True).start()
+        dht_addr = (host, int(dht_port))
+        if log:
+            log('DHT 引导节点同进程启动 %s:%d' % (host, int(dht_port)))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     _reuse_addr(srv)
     srv.bind((host, int(port)))
@@ -95,7 +113,7 @@ def serve_relay(port, log=None, host='0.0.0.0'):
                 conn, addr = srv.accept()
             except OSError:
                 return
-            threading.Thread(target=_relay_conn, args=(conn, addr, log),
+            threading.Thread(target=_relay_conn, args=(conn, addr, log, dht_addr),
                              daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
@@ -125,7 +143,15 @@ def discover(relay_host, relay_port, lport=0, timeout=CONNECT_TIMEOUT):
         raise ValueError('TCP relay 没有返回映射: %r' % (line,))
     parts = line.split()
     s.settimeout(None)
-    return s, (parts[1], int(parts[2]))
+    mapping = (parts[1], int(parts[2]))
+    dht_addr = None
+    if len(parts) >= 6 and parts[3] == 'DHT':
+        dh = parts[4]
+        # relay 绑 0.0.0.0 时会报成 0.0.0.0，换成它实际被访问的那个地址
+        if dh in ('0.0.0.0', '::', ''):
+            dh = relay_host
+        dht_addr = (dh, int(parts[5]))
+    return s, mapping, dht_addr
 
 
 # ------------------------------------------------------------------ 打洞
@@ -248,10 +274,10 @@ class PunchChannel(object):
     """
 
     def __init__(self, seed, pub, boot, my_dev, relay, log=None,
-                 dht_node=None):
+                 dht_node=None, auto_dht=True):
         from okrp_dht import DHTNode
         self.my_dev = my_dev
-        self.boot = boot
+        self.boot = list(boot or [])
         self.log = log
         # 允许传 logging.Logger，也允许传 "一个字符串参数的函数"
         if log is None:
@@ -260,14 +286,19 @@ class PunchChannel(object):
             self._emit = log.info
         else:
             self._emit = log
-        self.node = dht_node or DHTNode(pub, seed, bind='::', log=log)
-        if dht_node is None:
-            threading.Thread(target=self.node.serve_forever, daemon=True).start()
-        self.node.bootstrap(boot)
-        self.keep, self.mapping = discover(relay[0], int(relay[1]))
+        self.keep, self.mapping, relay_dht = discover(relay[0], int(relay[1]))
         self.lport = self.keep.getsockname()[1]
         self._emit('TCP 映射发现 本地端口 %d → 公网 %s:%d'
                    % (self.lport, self.mapping[0], self.mapping[1]))
+        # relay 顺带给的 DHT 引导地址：客户端只需配 relay 一个参数
+        if auto_dht and not self.boot and relay_dht:
+            self.boot = [relay_dht]
+            self._emit('DHT 引导点取自 relay: %s:%d' % relay_dht)
+        self.node = dht_node or DHTNode(pub, seed, bind='::', log=log)
+        if dht_node is None:
+            threading.Thread(target=self.node.serve_forever, daemon=True).start()
+        if self.boot:
+            self.node.bootstrap(self.boot)
 
     def key_for(self, dev):
         return str(dev) + ':tcp'
@@ -327,8 +358,9 @@ def main(argv):
             return 0
     if role == 'discover':
         rp = opts.get('relay', '127.0.0.1:9201').split(':')
-        sock, m = discover(rp[0], int(rp[1]), int(opts.get('port', 0)))
-        print('公网映射 %s:%d（本地端口 %d）' % (m[0], m[1], sock.getsockname()[1]))
+        sock, m, d = discover(rp[0], int(rp[1]), int(opts.get('port', 0)))
+        print('公网映射 %s:%d（本地端口 %d）DHT=%r'
+              % (m[0], m[1], sock.getsockname()[1], d))
         try:
             while True:
                 time.sleep(5)

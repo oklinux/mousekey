@@ -410,12 +410,13 @@ class Server(object):
                 if ':' in it:
                     h, p = it.rsplit(':', 1)
                     _powers.append((h, int(p)))
-            if len(_r) >= 2 and _powers:
+            if len(_r) >= 2:
+                # dht_bootstrap 可以为空：relay 应答里会带它自己的 DHT 引导地址
                 threading.Thread(target=self.serve_tcp_punch,
                                  args=(_powers, self.cfg.get('dev') or socket.gethostname(),
                                        _r[0], int(_r[1])), daemon=True).start()
             else:
-                self.log.warning('tcp_relay 已配置但缺少 dht_bootstrap，TCP 打洞未启用')
+                self.log.warning('tcp_relay 格式应为 host:port，TCP 打洞未启用')
         # 每 5 秒回收一次空闲状态
         for s in socks:
             t = threading.Thread(target=self._accept_loop, args=(s,), daemon=True)

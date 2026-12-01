@@ -20,6 +20,7 @@
 | 5.5 | DHT 打洞信令多候选 + TCP 打洞真实链路验证 | 完成 |
 | 5.6 | TCP 映射发现接进主链路：真实 NAT 下同时打开直连，不依赖 OpenGNB | 完成 |
 | 5.7 | 部署布局固化为三机 systemd 服务，新增 `okrp dhtd` 常驻引导节点 | 完成 |
+| 5.8 | relay 兼做 DHT 引导，两端配置压到单个 `tcp_relay` 字段 | 完成 |
 
 当前版本 **0.4.0**。
 
@@ -309,17 +310,17 @@ g2（192.168.31.0/24，出口 106.111.16.58）与 g9（192.168.71.0/24，出口 
 - relay 是单点，必须公网可达；只传两行文本，带宽开销可以忽略。
 - 服务端每 3 秒轮询一次映射，同一地址 20 秒内只重试一次，避免空转打洞。
 
-## 部署布局（阶段 5.6 实际使用）
+## 部署布局
 
-三台机器的分工和落盘位置：
+只有三样东西，一台公网机器 + 两端各一个字符串。
 
-| 机器 | 角色 | 代码 | 配置 | 服务 |
-|---|---|---|---|---|
-| 公网 VPS | TCP relay | `/usr/lib/okrp` | — | `okrp-relay.service`（端口 9201） |
-| 服务端 | srv + 打洞 | `/usr/lib/okrp` | `/etc/okrp/server.ini`、`server.key` | `okrp.service` |
-| 客户端 | cli + DHT 引导 | `/usr/lib/okrp` | `/etc/okrp/g9.okr`、`client.key`、`dht.key` | `okrp-client.service`、`okrp-dht.service` |
+| 机器 | 装什么 | 跑什么 |
+|---|---|---|
+| 公网 VPS | `/usr/lib/okrp` + `/usr/bin/okrp` | `okrp-relay.service` |
+| 服务端 | 同上 | `okrp.service` |
+| 客户端 | 同上 | `okrp-client.service` |
 
-`/usr/bin/okrp` 是一个七行包装脚本，把 `/usr/lib/okrp` 加进 `sys.path` 后调 `okrp.main()`：
+`/usr/bin/okrp` 是七行包装脚本：
 
 ```python
 #!/usr/bin/env python3
@@ -329,13 +330,15 @@ from okrp import main
 sys.exit(main())
 ```
 
-**DHT 引导点**：`okrp dhtd` 起一个常驻 DHT 节点，只做路由和信令存储，不承载流量。放在客户端侧（`0.0.0.0:7800`），服务端通过 `dht_bootstrap` 指过去。
+**公网 VPS** —— 一个进程同时当 TCP relay 和 DHT 引导节点：
 
 ```sh
-okrp dhtd -k /etc/okrp/dht.key --bind 0.0.0.0 --port 7800
+okrp tcpstun --port 9201 --dht-port 9301 --dht-key /etc/okrp/relay.key
 ```
 
-服务端 `server.ini`：
+它告诉两端各自的 TCP 公网映射，顺带把 DHT 引导地址一起下发。所以**两端都不用再配 DHT**。
+
+**服务端** `/etc/okrp/server.ini`：
 
 ```ini
 [server]
@@ -345,21 +348,17 @@ host_key = /etc/okrp/server.key
 dev = g9srv
 status_addr = 127.0.0.1:7811
 p2p_port = 7791
-tcp_relay = <公网VPS>:9201
-dht_bootstrap = 10.80.0.2:7800
-crypto_enable = true
-mux_enable = true
+tcp_relay = <VPS>:9201
 ```
 
-客户端 `.okr`：
+**客户端** `/etc/okrp/g9.okr`：
 
 ```ini
 [link]
 name = g9
 addr = 10.80.0.9:7711
 dev = g9srv
-dht = 10.80.0.2:7800
-tcp_relay = <公网VPS>:9201
+tcp_relay = <VPS>:9201
 crypto = 1
 mux = 1
 
@@ -369,12 +368,15 @@ fport = 10022
 lport = 22
 ```
 
-装完后在客户端 `ssh -p 10022 <user>@127.0.0.1` 即可登入服务端，链路是打洞直连：
+就这么多。`tcp_relay` 一行启用打洞；不写它就走 `addr` 直连。`addr` 也可以不写，那就全靠打洞。
+
+装完在客户端 `ssh -p 10022 <user>@127.0.0.1` 登服务端：
 
 ```
-[cli] TCP 打洞成功 114.92.168.69:11589（本地端口 36720）
-[srv] TCP 打洞接入 106.111.16.58:37457（设备 oukan-pc）
-[srv] 客户端 ... 加密=1 mux=1
+[cli] TCP 映射发现 本地端口 36742 → 公网 106.111.16.58:37462
+[cli] DHT 引导点取自 relay: 47.236.139.20:9301
+[cli] TCP 打洞成功 114.92.168.69:11751（本地端口 36742）
+[srv] TCP 打洞接入 106.111.16.58:37462（设备 oukan-pc）
 [srv] 多路流建立 设备=oukan-pc 流=1 -> 127.0.0.1:22
 ```
 
