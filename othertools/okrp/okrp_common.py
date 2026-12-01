@@ -278,6 +278,7 @@ def load_okr(path):
                 'crypto': kv.get('crypto', '1'),
                 'crypto_required': kv.get('crypto_required', '0'),
                 'mux': kv.get('mux', '1'),
+                'gnb_nets': kv.get('gnb_nets', ''),
             }
     if not links:
         raise ValueError('%s 缺少 [link] 段' % path)
@@ -289,7 +290,8 @@ def load_server_ini(path):
            'control_port': 7000, 'ip_whitelist': '',
            'dht_enable': True, 'dht_allow_small_traffic': True,
            'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'dev': '', 'announce_host': '',
-           'host_key': '', 'crypto_enable': True, 'crypto_required': False,
+           'host_key': '', 'gnb_nets': '',
+           'crypto_enable': True, 'crypto_required': False,
            'log_format': 'text', 'status_addr': '', 'mux_enable': True}
     if not os.path.exists(path):
         return cfg

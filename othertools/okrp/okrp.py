@@ -5,6 +5,7 @@
 import argparse
 import base64
 import json
+import logging
 import os
 import socket
 import sys
@@ -38,6 +39,16 @@ def cmd_srv(args):
         return 2
     setup_log(cfg.get('log_level', 'info'),
               fmt=cfg.get('log_format', 'text')).info('okrp srv %s 启动', VERSION)
+    try:
+        from okrp_netif import describe, gnb_nets as _gnb
+        _nets = _gnb(cfg.get('gnb_nets'))
+        logging.getLogger('okrp').info('本机接口: %s', describe(cfg.get('gnb_nets')))
+        if _nets:
+            logging.getLogger('okrp').info(
+                '识别到 OpenGNB 虚拟网段 %s，IPv4 打洞会跳过这些网段',
+                ', '.join(str(n) for n in _nets))
+    except Exception:
+        pass
     srv = Server(cfg, key, conf_path=args.conf)
     p2p = getattr(args, 'p2p_port', 0) or str(cfg.get('p2p_port', 0) or '')
     if p2p and str(p2p) != '0':

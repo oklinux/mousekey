@@ -98,6 +98,16 @@ class Server(object):
             socks.append(s)
         if not socks:
             return None
+        try:
+            from okrp_netif import gnb_nets as _gnb, list_ifaces
+            _nets = _gnb(self.cfg.get('gnb_nets'))
+            if _nets:
+                _names = [it['name'] for it in list_ifaces() if it['gnb']]
+                self.log.info('P2P 监听会覆盖 OpenGNB 接口 %s（%s），这些地址上不需要打洞',
+                              ','.join(_names) or '?',
+                              ','.join(str(n) for n in _nets))
+        except Exception:
+            pass
         self.log.info('P2P 打洞监听 0.0.0.0:%s（%d 个端口）',
                       '%d-%d' % (ports[0], ports[-1]) if len(ports) > 1 else str(ports[0]),
                       len(socks))

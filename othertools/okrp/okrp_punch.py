@@ -317,11 +317,33 @@ def recall(key):
     return rec.get('host'), int(rec.get('port') or 0)
 
 
-def connect(host, ports, timeout=15.0, log=None, memo_key=None, quick=True):
-    """探测 → 直连 → 同时打开 → 记忆。返回 (sock, kind)。"""
+def connect(host, ports, timeout=15.0, log=None, memo_key=None, quick=True,
+            gnb_nets=None):
+    """探测 → 直连 → 同时打开 → 记忆。返回 (sock, kind)。
+
+    host 落在 OpenGNB 虚拟网段时不做打洞：那条路已经是 OpenGNB 打通的
+    无 NAT 平面，打洞必然白跑，直接普通 TCP 连即可。
+    """
     ports = parse_ports(ports)
     if not ports:
         raise ValueError('没有可用的 P2P 端口')
+    try:
+        from okrp_netif import is_gnb_ip
+        if is_gnb_ip(host, gnb_nets):
+            last = None
+            for p in ports:
+                try:
+                    sk = socket.create_connection((host, p), min(5, timeout))
+                except OSError as e:
+                    last = e
+                    continue
+                if log:
+                    log.info('目标 %s 位于 OpenGNB 虚拟网段，跳过打洞（%s:%d）', host, host, p)
+                sk.settimeout(None)
+                return sk, 'gnb-direct'
+            raise socket.timeout('GNB 网段直连失败: %s (%s)' % (host, last))
+    except ImportError:
+        pass
     tried = list(ports)
     memo = recall(memo_key) if memo_key else None
     if memo and memo[1] in ports:

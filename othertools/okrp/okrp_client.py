@@ -174,6 +174,7 @@ class Tunnel(object):
             from okrp_common import parse_openssh_pub
             self.expect_fp = fingerprint(parse_openssh_pub(link['sshkey'])[1])
         self.p2p_port = p2p_port
+        self.gnb_nets = link.get('gnb_nets') or ''
         try:
             from okrp_punch import parse_ports
             self.p2p_ports = parse_ports(p2p_port) if p2p_port else []
@@ -211,7 +212,8 @@ class Tunnel(object):
         if self.p2p_ports:
             from okrp_punch import connect as p2p_connect
             sock, kind = p2p_connect(host, self.p2p_ports, timeout=self.timeout,
-                                     log=self.log, memo_key='%s:%s' % (self.addr[0], self.link_name))
+                                     log=self.log, gnb_nets=self.gnb_nets,
+                                     memo_key='%s:%s' % (self.addr[0], self.link_name))
             self.link_type = kind
         else:
             sock = socket.create_connection((host, port), self.timeout)
