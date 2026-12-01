@@ -279,6 +279,7 @@ def load_okr(path):
                 'crypto_required': kv.get('crypto_required', '0'),
                 'mux': kv.get('mux', '1'),
                 'gnb_nets': kv.get('gnb_nets', ''),
+                'mac': kv.get('mac', '1'),
             }
     if not links:
         raise ValueError('%s 缺少 [link] 段' % path)
@@ -290,7 +291,7 @@ def load_server_ini(path):
            'control_port': 7000, 'ip_whitelist': '',
            'dht_enable': True, 'dht_allow_small_traffic': True,
            'dht_port': 0, 'dht_bootstrap': '', 'p2p_port': 0, 'dev': '', 'announce_host': '',
-           'host_key': '', 'gnb_nets': '',
+           'host_key': '', 'gnb_nets': '', 'allow_mac': '',
            'crypto_enable': True, 'crypto_required': False,
            'log_format': 'text', 'status_addr': '', 'mux_enable': True}
     if not os.path.exists(path):
@@ -312,7 +313,8 @@ def load_server_ini(path):
                 cfg[k] = v
             elif k in ('log_format', 'status_addr'):
                 cfg[k] = v
-            elif k in ('host_key', 'dht_bootstrap', 'dev', 'announce_host'):
+            elif k in ('host_key', 'dht_bootstrap', 'dev', 'announce_host',
+                       'gnb_nets', 'allow_mac'):
                 cfg[k] = v
     return cfg
 

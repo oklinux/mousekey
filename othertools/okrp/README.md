@@ -16,6 +16,7 @@
 | 5.1 | 系统服务化：SysV/rc.d 脚本、systemd 单元、SIGTERM 优雅退出、SIGHUP 热重载 | 完成 |
 | 5.2 | IPv4 打洞强化：端口区间、三类探测、真同时打开、自连检测、快速失败、成功记忆 | 完成 |
 | 5.3 | OpenGNB 网段识别：打洞跳过虚拟网段，本机地址枚举排除 gnb 接口 | 完成 |
+| 5.4 | 设备标识改为网卡 MAC：握手携带、白名单准入、启动与状态展示 | 完成 |
 
 当前版本 **0.4.0**。
 
@@ -140,6 +141,40 @@ journalctl -u okrp -f
 私钥路径写在 `server.ini` 的 `host_key=/etc/okrp/server.key`，不要塞进 `ExecStart`——systemd 不会把变量按空格拆成多个参数。要加别的命令行参数（如 `--reverse-dev`）用 `systemctl edit okrp` 写 override，覆盖整条 `ExecStart`。
 
 **热重载覆盖范围**：`ip_whitelist`、`crypto_enable`、`crypto_required`、`mux_enable`、`log_level`。改 `bind_addr`/`control_port` 这类监听参数必须 restart，reload 不会动它们（避免已建立的隧道断开）。若新配置写错，reload 只打一条 WARNING 并保留旧配置，服务不中断。
+
+## 设备标识（阶段 5.4）
+
+公钥不适合当标识符。它是公开信息，会出现在 DHT 记录、状态文件、日志里，谁都能抄一份贴到自己机器上自称是那台设备。标识符应该是跟这台机器绑定的标签，认证则交给 Ed25519 签名——两件事分开。
+
+`okrp_ident.py` 取**本机第一块网卡的 MAC** 作为标识：
+
+- 优先级：有默认路由的接口 → 有 `/sys/class/net/<if>/device` 的物理网卡 → 其它非虚拟网卡
+- 跳过虚拟接口：`lo`、`gnb*`、`docker*`、`veth*`、`br-*`、`virbr*`、`tun*`、`tap*`、`wg*`、`sit*`、`ppp*`、`dummy*` 等
+- 握手报文带两个字段：`mac`（明文，方便运维核对）和 `mid`（MAC 的 SHA-256 前 12 位，做标识不泄露原值）
+
+启动时：
+
+```
+INFO 本机标识 enp3s0/00:23:9e:05:b3:48 (7bd22670312e)
+```
+
+服务端接入时：
+
+```
+INFO 客户端 10.80.0.2 设备=oukan-pc mac=00:23:9e:05:b3:48 标识=7bd22670312e 指纹=SHA256:... 加密=1 mux=1
+```
+
+**白名单**（`server.ini`）：
+
+```
+allow_mac=00:23:9e:05:b3:48,c8:cb:b8:12:18:27
+```
+
+逗号分隔，可以写明文 MAC，也可以写 `mid`。不在名单里的直接拒绝，日志给 `MAC 不在白名单: xx:xx:...`。
+
+不想上报标识时，`.okr` 的 `[link]` 段写 `mac=0`。
+
+**安全边界**：MAC 可以随意伪造，`allow_mac` 只是准入过滤，不能替代验签。真正的身份保证仍然是握手阶段的 Ed25519 双向验签加可选的 `sshkey` 指纹比对；白名单的作用是不让无关设备进入握手流程、少暴露一点服务端信息。
 
 ## 对称 NAT 验证（阶段 5 补做）
 

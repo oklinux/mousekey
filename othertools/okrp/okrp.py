@@ -296,6 +296,11 @@ def cmd_keyinfo(args):
     print('私钥: %s' % key)
     print('公钥: %s' % line)
     print('指纹: %s' % fingerprint(pub))
+    try:
+        from okrp_ident import describe as _ident
+        print('本机标识: %s' % _ident())
+    except Exception:
+        pass
     return 0
 
 

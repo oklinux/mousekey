@@ -175,6 +175,17 @@ class Tunnel(object):
             self.expect_fp = fingerprint(parse_openssh_pub(link['sshkey'])[1])
         self.p2p_port = p2p_port
         self.gnb_nets = link.get('gnb_nets') or ''
+        self.report_mac = str(link.get('mac', '1')).lower() not in ('0', 'false', 'no', 'off')
+        self.mac = ''
+        self.mid = ''
+        if self.report_mac:
+            try:
+                from okrp_ident import mac_id, primary_mac
+                self.mac = primary_mac()
+                self.mid = mac_id(self.mac)
+            except Exception:
+                self.mac = ''
+                self.mid = ''
         try:
             from okrp_punch import parse_ports
             self.p2p_ports = parse_ports(p2p_port) if p2p_port else []
@@ -226,6 +237,7 @@ class Tunnel(object):
         xsk, xpk = x25519_keypair()
         msg = b'okrp-hello' + self.pub + nonce + str(ts).encode() + xpk
         hello = {'v': 2, 'dev': socket.gethostname(), 'link': self.link_name,
+                 'mac': self.mac, 'mid': self.mid,
                  'pub': base64.b64encode(self.pub).decode(),
                  'nonce': base64.b64encode(nonce).decode(), 'ts': ts,
                  'xpk': base64.b64encode(xpk).decode(),
@@ -552,6 +564,11 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
     log = setup_log('info')
     seed, pub = load_privkey(key_path)
     log.info('本机设备 %s 公钥指纹 %s', socket.gethostname(), fingerprint(pub))
+    try:
+        from okrp_ident import describe as _ident
+        log.info('本机标识 %s', _ident())
+    except Exception:
+        pass
     tunnels = []
     for conf in confs:
         link_name, link = conf['link']
@@ -589,8 +606,16 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
 
 
 def write_state(tunnels):
+    mac = ''
+    mid = ''
+    try:
+        from okrp_ident import mac_id, primary_mac
+        mac = primary_mac()
+        mid = mac_id(mac)
+    except Exception:
+        pass
     data = {'okrp': VERSION, 'role': 'cli', 'pid': os.getpid(),
-            'ts': int(time.time()),
+            'ts': int(time.time()), 'mac': mac, 'mid': mid,
             'tunnels': [{'name': t.conf['name'], 'fport': t.conf['fport'],
                          'lport': t.conf['lport'], 'link': t.link_name,
                          'state': t.state, 'conns': t.conns,

@@ -29,6 +29,11 @@ class Server(object):
                                     fmt=cfg.get('log_format', 'text'))
         self.seed, self.pub = load_privkey(key_path)
         self.log.info('服务端公钥指纹 %s', fingerprint(self.pub))
+        try:
+            from okrp_ident import describe as _ident
+            self.log.info('本机标识 %s', _ident())
+        except Exception:
+            pass
         self.whitelist = [x.strip() for x in cfg.get('ip_whitelist', '').split(',')
                           if x.strip()]
         self.sock = None
@@ -413,6 +418,14 @@ class Server(object):
         sig = ed25519_sign(self.seed,
                            b'okrp-ack' + self.pub + snonce + str(sts).encode() + xpk)
         want = bool(self.cfg.get('crypto_enable', True))
+        allow_mac = str(self.cfg.get('allow_mac') or '').replace(';', ',').split(',')
+        allow_mac = [x.strip().lower() for x in allow_mac if x.strip()]
+        if allow_mac:
+            got = str(hello.get('mac') or '').lower()
+            gid = str(hello.get('mid') or '').lower()
+            if got not in allow_mac and gid not in allow_mac:
+                self.log.warning('MAC 不在白名单，拒绝 %s: %s', addr[0] if addr else '?', got or '未上报')
+                raise ValueError('MAC 不在白名单: %s' % (got or '未上报'))
         ack = {'v': 2, 'pub': base64.b64encode(self.pub).decode(),
                'nonce': base64.b64encode(snonce).decode(), 'ts': sts,
                'xpk': base64.b64encode(xpk).decode(),
@@ -440,8 +453,10 @@ class Server(object):
                 self.conns += 1
                 if link.encrypted:
                     self.crypto_conns += 1
-            self.log.info('客户端 %s 设备=%s 指纹=%s 加密=%d mux=%d', addr[0],
-                          hello.get('dev'), fingerprint(base64.b64decode(hello['pub'])),
+            self.log.info('客户端 %s 设备=%s mac=%s 标识=%s 指纹=%s 加密=%d mux=%d',
+                          addr[0], hello.get('dev'), hello.get('mac') or '-',
+                          hello.get('mid') or '-',
+                          fingerprint(base64.b64decode(hello['pub'])),
                           1 if link.encrypted else 0,
                           1 if hello.get('v', 1) >= 2 else 0)
             self._session(link, hello.get('dev', ''))
