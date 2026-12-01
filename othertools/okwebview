@@ -1799,25 +1799,37 @@ def _xor_dist(a, b):
     return int.from_bytes(bytes(x ^ y for x, y in zip(a, b)), 'big')
 
 
-def _pack_nodes(nodes):
+def _pack_nodes(nodes, af=4):
     buf = b''
     for nid, (ip, port) in nodes[:8]:
         try:
-            ipb = socket.inet_aton(ip)
+            ipb = socket.inet_pton(socket.AF_INET6 if af == 6 else socket.AF_INET, ip)
         except OSError:
             continue
         buf += nid + ipb + struct.pack('>H', port)
     return buf
 
 
-def _unpack_nodes(raw):
+def _unpack_nodes(raw, af=4):
+    step = 38 if af == 6 else 26
+    fam = socket.AF_INET6 if af == 6 else socket.AF_INET
     out = []
-    for i in range(0, len(raw) - 25, 26):
+    for i in range(0, len(raw) - step + 1, step):
         nid = raw[i:i + 20]
-        ip = socket.inet_ntoa(raw[i + 20:i + 24])
-        port = struct.unpack('>H', raw[i + 24:i + 26])[0]
+        ip = socket.inet_ntop(fam, raw[i + 20:i + 20 + (16 if af == 6 else 4)])
+        port = struct.unpack('>H', raw[i + step - 2:i + step])[0]
         if port:
             out.append((nid, (ip, port)))
+    return out
+
+
+def _unpack_peers6(raw):
+    out = []
+    for i in range(0, len(raw) - 17, 18):
+        ip = socket.inet_ntop(socket.AF_INET6, raw[i:i + 16])
+        port = struct.unpack('>H', raw[i + 16:i + 18])[0]
+        if port:
+            out.append((ip, port))
     return out
 
 
@@ -1834,7 +1846,8 @@ def _unpack_peers(raw):
 class DHTNode(object):
     """UDP DHT 节点：bootstrap、find_node、get_peers、announce_peer、被动应答。"""
 
-    def __init__(self, port=6881, bt_port=None, verbose=False):
+    def __init__(self, port=6881, bt_port=None, verbose=False, family=4):
+        self.family = family
         self.id = os.urandom(20)
         self.bt_port = bt_port or port
         self.verbose = verbose
@@ -1846,12 +1859,14 @@ class DHTNode(object):
         self._tid = 0
         self._seq = 0
         self.closed = False
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        af = socket.AF_INET6 if family == 6 else socket.AF_INET
+        anyaddr = '::' if family == 6 else '0.0.0.0'
+        self.sock = socket.socket(af, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            self.sock.bind(('0.0.0.0', port))
+            self.sock.bind((anyaddr, port))
         except OSError:
-            self.sock.bind(('0.0.0.0', 0))
+            self.sock.bind((anyaddr, 0))
         self.port = self.sock.getsockname()[1]
         self.sock.settimeout(0.3)
         self._thread = threading.Thread(target=self._loop)
@@ -1937,17 +1952,26 @@ class DHTNode(object):
         if q == b'ping':
             pass
         elif q == b'find_node':
-            r[b'nodes'] = _pack_nodes(self._closest(a.get(b'target') or self.id))
+            tgt = a.get(b'target') or self.id
+            r[b'nodes' if self.family == 4 else b'nodes6'] = _pack_nodes(
+                self._closest(tgt), self.family)
         elif q == b'get_peers':
             ih = a.get(b'info_hash') or b''
             r[b'token'] = self._token(addr[0])
             with self.lock:
                 vals = self.peers.get(ih)
             if vals:
-                r[b'values'] = [socket.inet_aton(ip) + struct.pack('>H', p)
-                                for ip, p in list(vals)[:50]]
+                packed = []
+                for ip, prt in list(vals)[:50]:
+                    fam = socket.AF_INET6 if ':' in ip else socket.AF_INET
+                    try:
+                        packed.append(socket.inet_pton(fam, ip) + struct.pack('>H', prt))
+                    except OSError:
+                        continue
+                r[b'values'] = packed
             else:
-                r[b'nodes'] = _pack_nodes(self._closest(ih))
+                r[b'nodes' if self.family == 4 else b'nodes6'] = _pack_nodes(
+                    self._closest(ih), self.family)
             self.tokens[r[b'token']] = (addr[0], ih)
         elif q == b'announce_peer':
             ih = a.get(b'info_hash') or b''
@@ -1976,11 +2000,13 @@ class DHTNode(object):
                 addr = (socket.gethostbyname(host), port)
             except OSError:
                 continue
-            r = self.call(addr, 'find_node', {b'id': self.id, b'target': self.id},
+            r = self.call(addr, 'find_node',
+                          {b'id': self.id, b'target': self.id, b'want': [b'n4', b'n6']},
                           timeout=timeout)
             if r:
                 self._add_node(addr, r.get(b'id'))
-                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')) + \
+                        _unpack_nodes(r.get(b'nodes6', b''), 6):
                     self._add_node(a, nid)
         if self.verbose:
             print('  DHT 引导完成，节点 %d 个' % len(self.nodes))
@@ -2013,7 +2039,8 @@ class DHTNode(object):
 
             def one(i, addr):
                 results[i] = self.call(addr, 'get_peers',
-                                       {b'id': self.id, b'info_hash': infohash},
+                                       {b'id': self.id, b'info_hash': infohash,
+                                        b'want': [b'n4', b'n6']},
                                        timeout=min(4, max(1, deadline - time.time())))
 
             import threading as _th
@@ -2029,17 +2056,20 @@ class DHTNode(object):
                     continue
                 self._add_node(item[1], r.get(b'id'))
                 vals = r.get(b'values')
+                if isinstance(vals, bytes):
+                    vals = [vals]
                 if isinstance(vals, list):
                     for v in vals:
-                        if isinstance(v, bytes):
-                            for p in _unpack_peers(v):
-                                found.add(p)
-                elif isinstance(vals, bytes):
-                    for p in _unpack_peers(vals):
-                        found.add(p)
+                        if not isinstance(v, bytes):
+                            continue
+                        if self.family == 6:
+                            found.update(_unpack_peers6(v))
+                        else:
+                            found.update(_unpack_peers(v))
                 if r.get(b'token'):
                     tokens.append((item[1], r[b'token']))
-                for nid, a in _unpack_nodes(r.get(b'nodes', b'')):
+                for nid, a in _unpack_nodes(r.get(b'nodes', b'')) + \
+                        _unpack_nodes(r.get(b'nodes6', b''), 6):
                     self._add_node(a, nid)
                     pool.append((nid, a, time.time()))
             pool.sort(key=lambda x: _xor_dist(x[0], infohash))
@@ -2186,7 +2216,7 @@ class BTClient(object):
         self._stop = False
         self._ctx = ssl._create_unverified_context() if insecure else None
         self.use_dht = use_dht
-        self.dht = None
+        self.dht = []
         data = source
         if isinstance(source, str) and os.path.exists(source):
             with open(source, 'rb') as f:
@@ -2281,15 +2311,19 @@ class BTClient(object):
         print('  磁力链接：先从 DHT 取元数据…')
         peers = []
         if self.use_dht:
-            try:
-                self.dht = DHTNode(bt_port=self.port, verbose=self.verbose)
-                if self.dht.bootstrap():
-                    got, tokens = self.dht.get_peers(self.infohash, timeout=min(30, timeout))
+            self._start_dht()
+            for node in self.dht:
+                try:
+                    if not node.bootstrap():
+                        continue
+                    got, tokens = node.get_peers(self.infohash, timeout=min(30, timeout))
                     peers.extend(sorted(got))
-                    self.dht.announce(self.infohash, tokens)
-            except Exception as e:
-                if self.verbose:
-                    print('  DHT 失败: %s' % e)
+                    node.announce(self.infohash, tokens)
+                    if self.verbose:
+                        print('  DHT%s 找到 peer %d 个' % ('v6' if node.family == 6 else 'v4', len(got)))
+                except Exception as e:
+                    if self.verbose:
+                        print('  DHT 失败: %s' % e)
         if self.announce_urls:
             try:
                 peers.extend(self.announce())
@@ -2437,7 +2471,7 @@ class BTClient(object):
     def _is_self(self, p):
         if p[1] != self.port:
             return False
-        if p[0] in ('127.0.0.1', '::1'):
+        if p[0] in ('127.0.0.1', '::1', '::ffff:127.0.0.1'):
             return True
         try:
             return p[0] == socket.gethostbyname(socket.gethostname())
@@ -2457,15 +2491,28 @@ class BTClient(object):
     # ---------- 被动监听 / 做种 ----------
     def start_serve(self):
         for p in range(self.port, self.port + 8):
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock = None
             try:
-                sock.bind(('0.0.0.0', p))
-                sock.listen(20)
-                sock.settimeout(1)
+                s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s6.bind(('::', p))
+                s6.listen(20)
+                s6.settimeout(1)
+                sock = s6
             except OSError:
-                sock.close()
-                continue
+                if s6 is not None:
+                    s6.close()
+            if sock is None:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.bind(('0.0.0.0', p))
+                    sock.listen(20)
+                    sock.settimeout(1)
+                except OSError:
+                    sock.close()
+                    continue
             self.port = p
             self._serve_sock = sock
             break
@@ -2587,6 +2634,9 @@ class BTClient(object):
         if data.get(b'failure reason'):
             raise BTError(data[b'failure reason'].decode('utf-8', 'replace'))
         peers = data.get(b'peers', b'')
+        peers6 = data.get(b'peers6', b'')
+        if isinstance(peers6, bytes) and peers6:
+            out.extend(_unpack_peers6(peers6))
         if isinstance(peers, bytes):
             for i in range(0, len(peers) - 5, 6):
                 ip = socket.inet_ntoa(peers[i:i + 4])
@@ -2605,7 +2655,11 @@ class BTClient(object):
         """BEP 15 UDP tracker。"""
         pu = urllib.parse.urlparse(url)
         host, port = pu.hostname, pu.port or 6969
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            af = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)[0][0]
+        except OSError:
+            af = socket.AF_INET
+        sock = socket.socket(af, socket.SOCK_DGRAM)
         sock.settimeout(min(self.timeout, 6))
         try:
             tid = random.getrandbits(32)
@@ -2933,22 +2987,35 @@ class BTClient(object):
         return data
 
     # ---------- DHT ----------
+    def _start_dht(self):
+        if not isinstance(self.dht, list):
+            self.dht = []
+            for fam in (4, 6):
+                try:
+                    self.dht.append(DHTNode(bt_port=self.port, verbose=False, family=fam))
+                except Exception:
+                    pass
+        return self.dht
+
     def _dht_discover(self):
-        try:
-            self.dht = DHTNode(bt_port=self.port, verbose=self.verbose)
-        except Exception as e:
-            if self.verbose:
-                print('  DHT 启动失败: %s' % e)
-            return []
-        if not self.dht.bootstrap():
-            if self.verbose:
-                print('  DHT bootstrap 无响应，跳过')
-            return []
-        peers, tokens = self.dht.get_peers(self.infohash, timeout=min(30, self.timeout))
-        self.dht.announce(self.infohash, tokens)
-        if self.verbose:
-            print('  DHT 找到 peer %d 个' % len(peers))
-        return sorted(peers)
+        peers = []
+        for node in self._start_dht():
+            try:
+                if not node.bootstrap():
+                    if self.verbose:
+                        print('  DHT%s bootstrap 无响应，跳过'
+                              % ('' if node.family == 4 else 'v6'))
+                    continue
+                got, tokens = node.get_peers(self.infohash, timeout=min(30, self.timeout))
+                node.announce(self.infohash, tokens)
+                peers.extend(got)
+                if self.verbose:
+                    print('  DHT%s 找到 peer %d 个'
+                          % ('' if node.family == 4 else 'v6', len(got)))
+            except Exception as e:
+                if self.verbose:
+                    print('  DHT 失败: %s' % e)
+        return sorted(set(peers))
 
     # ---------- 主流程 ----------
     def download(self):
