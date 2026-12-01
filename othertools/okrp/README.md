@@ -32,3 +32,47 @@ okrp keyinfo                              # 本机公钥与指纹
 - 每条本地连接都会新建一条到服务端的握手连接（未做多路复用）。
 - 未实现 UDP 转发、限速、流量统计。
 - eD2K 之外的部分与 okwebview 无关，本工具不依赖 okddns 或云中转。
+
+## DHT 寻址（阶段 2）
+
+`okrp` 自带一个极简 Kademlia DHT（UDP，KRPC + bencode，纯标准库），只存签名记录，
+不做公共 BitTorrent 网络互通，用途是把自己的控制端口发布出去，让另一端在没有
+`addr` 配置时也能找到服务端。
+
+- 键 = `sha1("okrp:" + 设备名)`；值 = bencode 设备记录
+  `{dev, pub, addrs, port, ts, ttl, v, sig}`
+- `sig` 是对去掉 `sig` 后整条记录的 bencode 结果做的 Ed25519 签名
+- 任何节点取回记录都会用记录里的 `pub` 验签、并检查 TTL；被改动或过期的记录直接丢弃
+- UDP 同时监听 IPv6 与 IPv4（`::` 失败会退到 `0.0.0.0`，两者都绑时优先 IPv6 报文）
+
+发布与查询：
+
+```sh
+# 发布本机：设备名、对外地址、控制端口
+okrp publish --dev g9dev --addr 10.80.0.9 --port 7700 --bootstrap 10.80.0.2:7800
+
+# 查询设备
+okrp lookup g9dev --bootstrap 10.80.0.9:7800
+```
+
+`lookup` 输出设备名、地址、控制端口、公钥指纹与记录剩余有效期。
+
+引导节点可以写在 `/etc/okrp/server.ini`：
+
+```ini
+dht_port = 7800
+dht_bootstrap = 10.80.0.2:7800,10.80.0.9:7800
+```
+
+`.okr` 里如果不想写死 `addr`，可以改用设备名 + DHT 引导：
+
+```ini
+[link]
+name: g9link
+dev: g9dev
+dht: 10.80.0.9:7800
+sshkey: ssh-ed25519 AAAA... oklinux@g9
+```
+
+`cli` 启动时会先做一次 DHT 查询拿到 `addr`，再走正常握手；指纹比对仍然生效，
+所以即使 DHT 上被投毒也只能让你连不上，不能冒充服务端。

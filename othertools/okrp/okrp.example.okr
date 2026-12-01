@@ -8,7 +8,10 @@ lport:22
 [link]
 name:g9
 # 服务端地址（阶段 1 必填；阶段 2 起可由 DHT lookup 生成）
-addr:g9.example.com:7000
+addr: g9.example.com:7000
+# 不写 addr 时改用设备名 + DHT：
+# dev: g9dev
+# dht: 203.0.113.9:7800
 # 远端设备公钥，用于校验对端指纹
 sshkey:ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...
 passwordmd5:

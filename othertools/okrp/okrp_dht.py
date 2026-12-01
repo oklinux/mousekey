@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""okrp DHT 模块（阶段2）：KRPC(bencode) + Kademlia 路由 + Ed25519 签名的设备记录。
+
+设计要点：
+- 仅标准库；UDP 双栈（优先 IPv6 通配，回退 IPv4）
+- 记录内容用本机 Ed25519 私钥签名，任何节点取回后可用记录里的公钥验签，
+  因此 DHT 上投毒/伪造记录无法通过校验
+- 键 = sha1(b'okrp:' + 设备名)，值 = bencode 编码的设备记录
+"""
+
+import base64
+import hashlib
+import os
+import socket
+import struct
+import threading
+import time
+
+from okrp_common import ed25519_sign, ed25519_verify, setup_log
+
+K = 8                  # 每个桶最多节点
+MAX_STORE_TTL = 3600   # 记录过期（秒）
+RPC_TIMEOUT = 3.0
+DHT_VERSION = 1
+
+# ------------------------------------------------------------------ bencode
+def bencode(obj):
+    if isinstance(obj, bool):
+        return b'i' + (b'1' if obj else b'0') + b'e'
+    if isinstance(obj, int):
+        return b'i' + str(obj).encode() + b'e'
+    if isinstance(obj, bytes):
+        return str(len(obj)).encode() + b':' + obj
+    if isinstance(obj, str):
+        b = obj.encode()
+        return str(len(b)).encode() + b':' + b
+    if isinstance(obj, (list, tuple)):
+        return b'l' + b''.join(bencode(x) for x in obj) + b'e'
+    if isinstance(obj, dict):
+        out = [b'd']
+        for k in sorted(obj.keys(), key=lambda x: x.encode() if isinstance(x, str) else x):
+            out.append(bencode(k))
+            out.append(bencode(obj[k]))
+        out.append(b'e')
+        return b''.join(out)
+    raise TypeError('bencode 不支持的类型: %r' % type(obj))
+
+
+def bdecode(data, pos=0):
+    if pos >= len(data):
+        raise ValueError('bencode 数据截断')
+    c = data[pos:pos + 1]
+    if c == b'i':
+        end = data.index(b'e', pos)
+        return int(data[pos + 1:end]), end + 1
+    if c == b'l':
+        val = []
+        pos += 1
+        while data[pos:pos + 1] != b'e':
+            v, pos = bdecode(data, pos)
+            val.append(v)
+        return val, pos + 1
+    if c == b'd':
+        val = {}
+        pos += 1
+        while data[pos:pos + 1] != b'e':
+            k, pos = bdecode(data, pos)
+            v, pos = bdecode(data, pos)
+            if isinstance(k, bytes):
+                k = k.decode('utf-8', 'replace')
+            val[k] = v
+        return val, pos + 1
+    if c.isdigit():
+        colon = data.index(b':', pos)
+        ln = int(data[pos:colon])
+        return data[colon + 1:colon + 1 + ln], colon + 1 + ln
+    raise ValueError('bencode 非法数据: %r' % data[pos:pos + 8])
+
+
+def bdict(data):
+    obj, _ = bdecode(data)
+    if not isinstance(obj, dict):
+        raise ValueError('不是 bencode dict')
+    return obj
+
+
+# ------------------------------------------------------------------ 工具
+def node_id_for(pub_raw):
+    return hashlib.sha1(b'okrp-node:' + pub_raw).digest()
+
+
+def record_key(dev_name):
+    return hashlib.sha1(b'okrp:' + dev_name.encode()).digest()
+
+
+def _dist(a, b):
+    return int.from_bytes(a, 'big') ^ int.from_bytes(b, 'big')
+
+
+def _common_prefix(a, b):
+    x = _dist(a, b)
+    if x == 0:
+        return 160
+    return 160 - x.bit_length()
+
+
+def _norm_addr_addr(addr):
+    host = addr[0]
+    if host.startswith('::ffff:'):
+        host = host[7:]
+    return (host, int(addr[1]))
+
+
+def _txt(obj):
+    """把 bencode 解出的 bytes 文本字段转成 str，便于打印和比较（二进制字段不在此路径）。"""
+    if isinstance(obj, bytes):
+        try:
+            return obj.decode('utf-8')
+        except UnicodeDecodeError:
+            return obj
+    if isinstance(obj, list):
+        return [_txt(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _txt(v) for k, v in obj.items()}
+    return obj
+
+
+def _norm_addr(addr):
+    """把 recvfrom 的 4 元组地址规整成 2 元组，兼容 ::ffff: 映射地址。"""
+    host = addr[0]
+    if host.startswith('::ffff:'):
+        host = host[7:]
+    return (host, addr[1])
+
+
+def _txid():
+    return base64.b16encode(os.urandom(4)).lower()[:6]
+
+
+# ------------------------------------------------------------------ 路由表
+class RoutingTable(object):
+    def __init__(self, own_id):
+        self.own_id = own_id
+        self.buckets = [[] for _ in range(161)]
+        self.lock = threading.Lock()
+
+    def add(self, nid, addr):
+        if nid == self.own_id:
+            return
+        idx = _common_prefix(self.own_id, nid)
+        with self.lock:
+            bucket = self.buckets[idx]
+            for i, (oid, _) in enumerate(bucket):
+                if oid == nid:
+                    bucket[i] = (nid, addr)
+                    return
+            if len(bucket) < K:
+                bucket.append((nid, addr))
+
+    def closest(self, target, count=K):
+        with self.lock:
+            allnodes = [n for b in self.buckets for n in b]
+        allnodes.sort(key=lambda n: _dist(n[0], target))
+        return allnodes[:count]
+
+    def all(self):
+        with self.lock:
+            return [n for b in self.buckets for n in b]
+
+    def __len__(self):
+        return len(self.all())
+
+
+# ------------------------------------------------------------------ DHT 节点
+class DHTNode(object):
+    """可同时充当 DHT 服务端（应答 ping/find_node/get/put）与客户端。"""
+
+    def __init__(self, pub_raw, seed, bind='::', port=0, log=None):
+        self.pub = pub_raw
+        self.seed = seed
+        self.id = node_id_for(pub_raw)
+        self.log = log or setup_log('info', 'okrp.dht')
+        self.table = RoutingTable(self.id)
+        self.store = {}
+        self._store_lock = threading.Lock()
+        self._stop = threading.Event()
+        self.socks = self._bind(bind, port)
+        self.sock = self.socks[0]
+        self.addr = (self.sock.getsockname()[0], self.sock.getsockname()[1])
+
+    # ---- socket
+    def _bind(self, host, port):
+        """返回可用 socket 列表：IPv6 通配时同时监听 IPv4，避免 v6-only 环境下取不到 IPv4 报文。"""
+        socks, errors = [], []
+        want_v6 = (':' in host) or host in ('', '0.0.0.0')
+        want_v4 = (':' not in host) or host in ('', '::')
+        if want_v6:
+            h6 = host if ':' in host else '::'
+            try:
+                s6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                s6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                except OSError:
+                    pass
+                try:
+                    s6.bind((h6, port))
+                except OSError:
+                    s6.close()
+                    raise
+                socks.append(s6)
+            except OSError as e:
+                errors.append('v6: %s' % e)
+        if want_v4:
+            h4 = host if (':' not in host and host) else '0.0.0.0'
+            try:
+                s4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s4.bind((h4, port))
+                socks.append(s4)
+            except OSError as e:
+                errors.append('v4: %s' % e)
+        if not socks:
+            raise OSError('DHT 绑定失败: %s' % '; '.join(errors))
+        return socks
+
+    def close(self):
+        self._stop.set()
+        for sk in self.socks:
+            try:
+                sk.close()
+            except Exception:
+                pass
+
+    # ---- 记录
+    def build_record(self, dev, addrs, port, ttl=MAX_STORE_TTL):
+        rec = {'dev': dev,
+               'pub': base64.b64encode(self.pub).decode(),
+               'addrs': [a for a in addrs if a],
+               'port': int(port),
+               'ts': int(time.time()),
+               'ttl': int(ttl),
+               'v': DHT_VERSION}
+        canon = bencode(rec)
+        rec['sig'] = base64.b64encode(ed25519_sign(self.seed, canon)).decode()
+        return rec
+
+    @staticmethod
+    def verify_record(rec):
+        """返回 (ok, 原因)。ok 时保证 rec 里的公钥与签名一致。"""
+        try:
+            pub = base64.b64decode(rec['pub'])
+            sig = base64.b64decode(rec['sig'])
+            body = dict(rec)
+            body.pop('sig', None)
+            if not ed25519_verify(pub, bencode(body), sig):
+                return False, '签名不符'
+            if int(rec.get('ts', 0)) + int(rec.get('ttl', MAX_STORE_TTL)) < time.time():
+                return False, '记录已过期'
+            return True, pub
+        except Exception as e:
+            return False, '记录格式非法: %s' % e
+
+    def store_put(self, key, raw_rec, pub=None):
+        rec = _txt(bdict(raw_rec))
+        ok, info = self.verify_record(rec)
+        if not ok:
+            return False, info
+        if isinstance(info, bytes) and pub is not None and info != pub:
+            return False, '公钥与键不一致'
+        with self._store_lock:
+            self.store[key] = (raw_rec, time.time())
+        return True, ''
+
+    def store_get(self, key):
+        with self._store_lock:
+            item = self.store.get(key)
+        if not item:
+            return None
+        raw, _ = item
+        try:
+            rec = _txt(bdict(raw))
+        except Exception:
+            return None
+        ok, _ = self.verify_record(rec)
+        if not ok:
+            with self._store_lock:
+                self.store.pop(key, None)
+            return None
+        return raw
+
+    # ---- RPC 客户端
+    def _rpc(self, addr, method, args, timeout=RPC_TIMEOUT):
+        tx = _txid()
+        msg = bencode({'t': tx, 'y': 'q', 'q': method,
+                       'v': DHT_VERSION, 'a': args})
+        s = socket.socket(socket.AF_INET6 if ':' in str(addr[0]) else socket.AF_INET,
+                          socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            s.sendto(msg, addr)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                data, _ = s.recvfrom(65535)
+                try:
+                    resp = bdict(data)
+                except Exception:
+                    continue
+                if resp.get('t') != tx:
+                    continue
+                ry = resp.get('y')
+                ry = ry.decode() if isinstance(ry, bytes) else ry
+                if ry != 'r':
+                    raise ValueError(resp.get('e') and 'DHT 错误: %r' % resp.get('e'))
+                return resp.get('r', {})
+        finally:
+            s.close()
+        raise socket.timeout('RPC 超时: %s' % method)
+
+    def ping(self, addr):
+        r = self._rpc(addr, 'ping', {'id': self.id})
+        nid = r.get('id')
+        if isinstance(nid, bytes) and len(nid) == 20:
+            self.table.add(nid, addr)
+        return r
+
+    def find_node(self, addr, target):
+        r = self._rpc(addr, 'find_node', {'id': self.id, 'target': target})
+        for nid, host, port in r.get('nodes', [])[:K]:
+            if isinstance(nid, bytes) and len(nid) == 20 and host:
+                self.table.add(nid, (host.decode() if isinstance(host, bytes) else host, int(port)))
+        return r
+
+    # ---- 服务器端
+    def serve_forever(self):
+        import select
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select(self.socks, [], [], 1.0)
+            except (OSError, ValueError):
+                break
+            for sk in ready:
+                try:
+                    data, addr = sk.recvfrom(65535)
+                except OSError:
+                    continue
+                try:
+                    threading.Thread(target=self._handle, args=(data, addr, sk),
+                                     daemon=True).start()
+                except Exception:
+                    pass
+
+    def _handle(self, data, addr, sock=None):
+        try:
+            msg = bdict(data)
+        except Exception:
+            return
+        y = msg.get('y')
+        y = y.decode() if isinstance(y, bytes) else y
+        if y != 'q':
+            return
+        tx = msg.get('t')
+        q = msg.get('q')
+        q = q.decode() if isinstance(q, bytes) else q
+        a = msg.get('a', {}) or {}
+        nid = a.get('id')
+        if isinstance(nid, bytes) and len(nid) == 20:
+            self.table.add(nid, addr)
+        sk = sock or self.sock
+        rep = {'id': self.id}
+        try:
+            if q == 'ping':
+                pass
+            elif q == 'find_node':
+                target = a.get('target') or b'\x00' * 20
+                rep['nodes'] = [[n[0], str(n[1][0]).encode(), int(n[1][1])]
+                                for n in self.table.closest(target, K)]
+            elif q == 'get':
+                key = a.get('key')
+                raw = self.store_get(key) if key else None
+                rep['values'] = [raw] if raw else []
+            elif q == 'put':
+                key = a.get('key')
+                raw = a.get('value')
+                ok, why = self.store_put(key, raw)
+                rep['ok'] = 1 if ok else 0
+                rep['err'] = why.encode()
+                if ok:
+                    threading.Thread(target=self._replicate_onward,
+                                     args=(key, raw, int(a.get('hops', 0))),
+                                     daemon=True).start()
+            else:
+                sk.sendto(bencode({'t': tx, 'y': 'e', 'e': (203, b'unknown method')}), _norm_addr(addr))
+                return
+        except Exception as e:
+            sk.sendto(bencode({'t': tx, 'y': 'e', 'e': (203, str(e).encode())}), _norm_addr(addr))
+            return
+        sk.sendto(bencode({'t': tx, 'y': 'r', 'r': rep}), _norm_addr(addr))
+
+    def _replicate_onward(self, key, raw, hops):
+        """把记录继续推给更近的节点（最多 3 跳，防止风暴）。"""
+        if hops >= 3:
+            return
+        for nid, addr in self.table.closest(key, K):
+            if addr == self._own_addr():
+                continue
+            try:
+                self._rpc(addr, 'put', {'id': self.id, 'key': key,
+                                        'value': raw, 'hops': hops + 1}, timeout=2.0)
+            except Exception:
+                continue
+
+    def _own_addr(self):
+        return (self.addr[0], self.addr[1])
+
+    # ---- 迭代查找
+    def _walk(self, target, want='get', key=None, per_round=6):
+        """返回 {'nodes':..., 'values':[raw...]}。"""
+        candidates = list(self.table.closest(target, K))
+        queried = set()
+        values = []
+        for _ in range(6):
+            batch = [c for c in candidates if c[0] not in queried][:per_round]
+            if not batch:
+                break
+            for nid, addr in batch:
+                queried.add(nid)
+                try:
+                    if want == 'get':
+                        r = self._rpc(addr, 'get', {'id': self.id, 'key': key}, timeout=2.5)
+                        values.extend(r.get('values', []) or [])
+                        self.find_node(addr, target)
+                    else:
+                        self.find_node(addr, target)
+                except Exception:
+                    continue
+            candidates = self.table.closest(target, K * 2)
+            if want == 'get' and values:
+                break
+        return {'values': values, 'nodes': self.table.closest(target, K)}
+
+    def bootstrap(self, peers):
+        """peers: [(host, port), ...]；返回可用节点数。"""
+        ok = 0
+        for host, port in peers:
+            try:
+                self.ping((host, int(port)))
+                ok += 1
+            except Exception:
+                continue
+        if self.table.closest(self.id, 1):
+            try:
+                self.find_node(self.table.closest(self.id, 1)[0][1], self.id)
+            except Exception:
+                pass
+        return ok
+
+    def publish(self, dev, addrs, port, ttl=MAX_STORE_TTL, hops=1):
+        rec = self.build_record(dev, addrs, port, ttl)
+        key = record_key(dev)
+        raw = bencode(rec)
+        self.store_put(key, raw)
+        stored, failed = 1, 0
+        for nid, addr in self.table.closest(key, K):
+            if nid == self.id or _norm_addr_addr(addr) == _norm_addr_addr(self.addr):
+                continue
+            try:
+                self._rpc(addr, 'put', {'id': self.id, 'key': key,
+                                        'value': raw, 'hops': hops}, timeout=2.0)
+                stored += 1
+            except Exception:
+                failed += 1
+        return rec, stored, failed
+
+    def lookup(self, dev):
+        key = record_key(dev)
+        r = self._walk(key, 'get', key)
+        out = []
+        for raw in r['values']:
+            try:
+                rec = _txt(bdict(raw))
+            except Exception:
+                continue
+            ok, info = self.verify_record(rec)
+            if ok:
+                out.append(rec)
+        local = self.store_get(key)
+        if local:
+            rec = _txt(bdict(local))
+            if not any(x.get('dev') == rec.get('dev') and x.get('ts') == rec.get('ts') for x in out):
+                out.append(rec)
+        out.sort(key=lambda x: -int(x.get('ts', 0)))
+        return out

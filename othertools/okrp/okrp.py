@@ -3,15 +3,17 @@
 """okrp：单程序，子命令区分 srv / cli。"""
 
 import argparse
+import base64
 import json
 import os
 import socket
 import sys
+import time
 
 from okrp_common import (fingerprint, load_okr, load_privkey, load_server_ini,
                          parse_openssh_pub, setup_log)
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 DEFAULT_KEY = os.path.expanduser('~/.ssh/id_ed25519')
 DEFAULT_SRV = '/etc/okrp/server.ini'
 
@@ -52,6 +54,25 @@ def gather_confs(args):
     return out
 
 
+def resolve_dht_addr(link, key_path, boot):
+    """用 DHT 把设备名解析成 (host, port)。"""
+    import threading
+    from okrp_dht import DHTNode
+    seed, pub = load_privkey(key_path)
+    node = DHTNode(pub, seed, bind='::')
+    threading.Thread(target=node.serve_forever, daemon=True).start()
+    node.bootstrap(boot)
+    dev = link.get('dev') or link.get('name')
+    recs = node.lookup(dev)
+    if not recs:
+        raise ValueError('DHT 未找到设备 %s（已知节点 %d）' % (dev, len(node.table)))
+    rec = recs[0]
+    addrs = rec.get('addrs') or []
+    if not addrs:
+        raise ValueError('设备 %s 的记录里没有可用地址' % dev)
+    return (addrs[0], int(rec.get('port') or 0)), rec
+
+
 def cmd_cli(args):
     from okrp_client import run
     key = args.key or DEFAULT_KEY
@@ -64,8 +85,24 @@ def cmd_cli(args):
         link = confs[0]['link'][1]
         addr = parse_addr(link.get('addr', ''))
     if not addr:
-        print('缺少服务端地址：配置里写 addr = host:port，或 --addr 指定', file=sys.stderr)
-        return 2
+        link = confs[0]['link'][1]
+        boot = _parse_peers(args.bootstrap)
+        if not boot and link.get('dht'):
+            boot = _parse_peers(str(link['dht']).replace(' ', ',').split(','))
+        if not boot:
+            cfg = load_server_ini(DEFAULT_SRV)
+            boot = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+        if not boot:
+            print('缺少服务端地址：配置里写 addr = host:port，或用 --bootstrap 让 DHT 解析',
+                  file=sys.stderr)
+            return 2
+        try:
+            addr, rec = resolve_dht_addr(link, key, boot)
+        except Exception as e:
+            print('DHT 解析失败: %s' % e, file=sys.stderr)
+            return 2
+        print('DHT 解析到 %s:%s（设备 %s）' % (addr[0], addr[1], rec.get('dev')))
+        confs[0]['link'][1]['addr'] = '%s:%s' % addr
     run(confs, addr, key)
     return 0
 
@@ -105,14 +142,102 @@ def cmd_keyinfo(args):
     return 0
 
 
+def _parse_peers(items):
+    peers = []
+    for it in items or []:
+        it = it.strip()
+        if not it:
+            continue
+        if it.startswith('[') and ']' in it:
+            host, port = it.rsplit(']:', 1)
+            peers.append((host[1:], int(port)))
+        elif it.count(':') == 1:
+            host, port = it.rsplit(':', 1)
+            peers.append((host, int(port)))
+        else:
+            peers.append((it, 7001))
+    return peers
+
+
+def _auto_addrs():
+    ips = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None):
+            ip = info[4][0]
+            if '%' in ip:
+                ip = ip.split('%')[0]
+            if ip.startswith('127.') or ip in ('::1', '0.0.0.0', '::'):
+                continue
+            if ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+def _dht_node(args):
+    from okrp_dht import DHTNode
+    key = args.key or DEFAULT_KEY
+    seed, pub = load_privkey(key)
+    log = setup_log('warn')
+    return DHTNode(pub, seed, bind=getattr(args, 'bind', '::'),
+                   port=int(getattr(args, 'dht_port', 0) or 0), log=log)
+
+
 def cmd_publish(args):
-    print('publish 属于阶段 2（DHT 寻址），当前版本 %s 未实现。' % VERSION, file=sys.stderr)
-    return 3
+    import threading
+    from okrp_dht import DHTNode  # noqa: F401
+    node = _dht_node(args)
+    threading.Thread(target=node.serve_forever, daemon=True).start()
+    peers = _parse_peers(args.bootstrap)
+    if not peers:
+        cfg = load_server_ini(DEFAULT_SRV)
+        peers = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+    if not peers:
+        print('缺少 DHT 引导节点，用 --bootstrap host:port 指定', file=sys.stderr)
+        return 4
+    ok = node.bootstrap(peers)
+    dev = args.dev or socket.gethostname()
+    addrs = args.addr or _auto_addrs()
+    port = int(args.port or 0) or load_server_ini(DEFAULT_SRV).get('control_port', 7000)
+    rec, stored, failed = node.publish(dev, addrs, port, args.ttl)
+    print('设备 %s  键 %s' % (dev, record_key_hex(dev)))
+    print('地址 %s  端口 %d  节点 %d（成功 %d，失败 %d）' % (
+        ', '.join(addrs) or '-', port, ok, stored, failed))
+    print('DHT 端口 %s  本地节点数 %d' % (node.addr[1], len(node.table)))
+    return 0
+
+
+def record_key_hex(dev):
+    import hashlib
+    return hashlib.sha1(b'okrp:' + dev.encode()).hexdigest()[:16]
 
 
 def cmd_lookup(args):
-    print('lookup 属于阶段 2（DHT 寻址），当前版本 %s 未实现。' % VERSION, file=sys.stderr)
-    return 3
+    import threading
+    node = _dht_node(args)
+    threading.Thread(target=node.serve_forever, daemon=True).start()
+    peers = _parse_peers(args.bootstrap)
+    if not peers:
+        cfg = load_server_ini(DEFAULT_SRV)
+        peers = _parse_peers(str(cfg.get('dht_bootstrap', '')).replace(' ', ',').split(','))
+    if not peers:
+        print('缺少 DHT 引导节点，用 --bootstrap host:port 指定', file=sys.stderr)
+        return 4
+    node.bootstrap(peers)
+    recs = node.lookup(args.dev)
+    if not recs:
+        print('未找到设备 %s（节点数 %d，键 %s）' % (args.dev, len(node.table), record_key_hex(args.dev)))
+        return 1
+    for rec in recs:
+        from okrp_common import fingerprint as _fp
+        pub = base64.b64decode(rec['pub'])
+        print('设备 %s' % rec['dev'])
+        print('  地址 %s  控制端口 %s' % (', '.join(rec.get('addrs') or []) or '-', rec.get('port')))
+        print('  指纹 %s  更新 %ds 前  剩余 %ds' % (
+            _fp(pub), int(time.time()) - int(rec.get('ts', 0)),
+            int(rec.get('ts', 0)) + int(rec.get('ttl', 0)) - int(time.time())))
+    return 0
 
 
 def main(argv=None):
@@ -129,6 +254,7 @@ def main(argv=None):
     c.add_argument('--dir', help='批量加载目录下的 *.okr')
     c.add_argument('--addr', help='服务端地址 host:port，覆盖配置')
     c.add_argument('--key', help='本机私钥路径')
+    c.add_argument('--bootstrap', action='append', help='DHT 引导节点 host:port')
     c.set_defaults(func=cmd_cli)
 
     st = sub.add_parser('status', help='查看隧道状态')
@@ -138,10 +264,22 @@ def main(argv=None):
     k.add_argument('--key')
     k.set_defaults(func=cmd_keyinfo)
 
-    p = sub.add_parser('publish', help='向 DHT 发布本机信息（阶段2）')
+    p = sub.add_parser('publish', help='向 DHT 发布本机信息')
+    p.add_argument('--key')
+    p.add_argument('--dev', help='设备名，默认主机名')
+    p.add_argument('--addr', action='append', help='对外可达地址，可多次指定')
+    p.add_argument('--port', type=int, help='控制端口，默认读 server.ini')
+    p.add_argument('--ttl', type=int, default=3600)
+    p.add_argument('--bind', default='::')
+    p.add_argument('--dht-port', type=int, default=0)
+    p.add_argument('--bootstrap', action='append', help='引导节点 host:port')
     p.set_defaults(func=cmd_publish)
-    l = sub.add_parser('lookup', help='从 DHT 查询设备（阶段2）')
+    l = sub.add_parser('lookup', help='从 DHT 查询设备')
     l.add_argument('dev')
+    l.add_argument('--key')
+    l.add_argument('--bind', default='::')
+    l.add_argument('--dht-port', type=int, default=0)
+    l.add_argument('--bootstrap', action='append', help='引导节点 host:port')
     l.set_defaults(func=cmd_lookup)
 
     v = sub.add_parser('version', help='版本')

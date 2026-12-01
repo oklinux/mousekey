@@ -269,6 +269,9 @@ def load_okr(path):
                 'sshkey': kv.get('sshkey', ''),
                 'passwordmd5': kv.get('passwordmd5', ''),
                 'addr': kv.get('addr', ''),
+                'dev': kv.get('dev', ''),
+                'dht': kv.get('dht', ''),
+                'dht_port': int(kv.get('dht_port', 0) or 0),
             }
     if not links:
         raise ValueError('%s 缺少 [link] 段' % path)
@@ -279,14 +282,14 @@ def load_server_ini(path):
     cfg = {'log_level': 'info', 'bind_addr': '::,0.0.0.0',
            'control_port': 7000, 'ip_whitelist': '',
            'dht_enable': True, 'dht_allow_small_traffic': True,
-           'host_key': ''}
+           'dht_port': 0, 'dht_bootstrap': '', 'host_key': ''}
     if not os.path.exists(path):
         return cfg
     with open(path, 'rb') as f:
         sections = parse_ini_text(f.read().decode('utf-8', 'replace'))
     for name, kv in sections:
         for k, v in kv.items():
-            if k in ('control_port',):
+            if k in ('control_port', 'dht_port'):
                 cfg[k] = int(v)
             elif k in ('dht_enable', 'dht_allow_small_traffic'):
                 cfg[k] = v.lower() in ('1', 'true', 'yes', 'on')
@@ -296,7 +299,7 @@ def load_server_ini(path):
                 cfg[k] = v
             elif k == 'log_level':
                 cfg[k] = v
-            elif k == 'host_key':
+            elif k in ('host_key', 'dht_bootstrap'):
                 cfg[k] = v
     return cfg
 
