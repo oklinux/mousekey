@@ -161,15 +161,19 @@ def cmd_cli(args):
         node.bootstrap(boot)
         dev = socket.gethostname()
         target = confs[0]['link'][1].get('dev') or 'srv'
-        external = None
+        # 每个引导节点看到的源地址可能不同（对称 NAT 按目的地分配映射），
+        # 全部收集去重后一起通告，回拨方多几条候选就多几次机会。
+        cands = []
         for h, p in boot:
             try:
-                external = node.observe((h, int(p)))
-                break
+                ext = node.observe((h, int(p)))
             except Exception:
                 continue
-        if external:
-            node.announce_signal(target, dev, external[0], external[1], boot)
+            if ext and ext not in cands:
+                cands.append(ext)
+        external = cands[0] if cands else None
+        if cands:
+            node.announce_signal(target, dev, peers=boot, addrs=cands)
         def transport():
             import threading as _t, time as _time
             from okrp_dht import DHTNode as _Node
@@ -205,24 +209,28 @@ def cmd_cli(args):
         node.bootstrap(boot)
         dev = socket.gethostname()
         target = confs[0]['link'][1].get('dev') or 'srv'
-        host = None
+        cands = []
         for h, p in boot:
             try:
-                host = node.observe((h, int(p)))[0]
-                break
+                ext = node.observe((h, int(p)))
             except Exception:
                 continue
-        if not host:
+            if ext and ext not in cands:
+                cands.append(ext)
+        if not cands:
             host = node._local_host()
+            cands = [(host, reverse)]
+        host = cands[0][0]
 
         def announce():
             while True:
                 try:
-                    node.announce_signal(dev, dev, host, reverse, boot)   # 键=本机设备名
+                    node.announce_signal(dev, dev, reverse=reverse, peers=boot,
+                                         addrs=cands)   # 键=本机设备名
                 except Exception:
                     pass
                 time.sleep(20)
-        node.announce_signal(dev, dev, host, reverse, boot)
+        node.announce_signal(dev, dev, reverse=reverse, peers=boot, addrs=cands)
         _th.Thread(target=announce, daemon=True).start()
         print('反向拨号已通告：设备 %s 地址 %s:%d（供 %s 拨入）' % (dev, host, reverse, target))
     run(confs, addr, key, p2p_port=args.p2p or '', transport=transport, reverse=reverse)

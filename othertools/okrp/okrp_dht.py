@@ -412,7 +412,10 @@ class DHTNode(object):
                 rep['nodes'] = [[n[0], str(n[1][0]).encode(), int(n[1][1])]
                                 for n in self.table.closest(target, K)]
             elif q == 'sget':
-                rep['signal'] = self.signal_get(a.get('target'))
+                sigs = self.signal_get(a.get('target'))
+                rep['signals'] = sigs
+                if sigs:
+                    rep['signal'] = sigs[0]                # 兼容旧客户端
             elif q == 'sput':
                 ok = self.signal_put(a.get('target'), a.get('dev'),
                                      a.get('host'), int(a.get('port') or 0))
@@ -466,46 +469,82 @@ class DHTNode(object):
         return (self.addr[0], self.addr[1])
 
     # ---- 打洞信令（短 TTL，不做签名：只用于引导两端同时发起 TCP，连接本身仍靠握手验签）
+    # 一个设备可能在不同时间、从不同出口上报过地址（多网卡、换网络、对称 NAT 下
+    # 每个目的地映射不同），所以每个 target 存一组候选，取回时按新到旧给全部。
     SIGNAL_TTL = 60
+    MAX_SIGNALS = 8
 
-    def announce_signal(self, target, dev, host, port, peers=None):
+    def announce_signal(self, target, dev, host=None, port=None, peers=None,
+                        addrs=None):
         """把“我在哪”的信令推到 K 个最近节点，供 target 设备回拨。
 
-        peers 给 [(host, port), ...]（直接指定节点，比如引导节点）；
-        不给则挑路由表里离键最近的 K 个节点。
+        addrs 给 [(host, port), ...] 可一次通告多个候选地址（多网卡/多出口）；
+        不给则用单个 host/port。peers 给 [(host, port), ...] 直接指定接收节点
+        （引导节点），不给则挑路由表里离键最近的 K 个。
         """
         key = record_key('punch:' + target)
+        cands = []
+        if addrs:
+            for h, p in addrs:
+                if h and p:
+                    cands.append((str(h), int(p)))
+        elif host and port:
+            cands.append((str(host), int(port)))
+        if not cands:
+            return 0
         if peers:
             targets = [(None, (h, int(p))) for h, p in peers]
         else:
             targets = self.table.closest(key, K)
         n = 0
         for nid, addr in targets:
-            try:
-                self._rpc(addr, 'sput', {'id': self.id, 'target': target, 'dev': dev,
-                                         'host': host, 'port': int(port)}, timeout=2.0)
-                n += 1
-            except Exception:
-                continue
+            for h, p in cands:
+                try:
+                    self._rpc(addr, 'sput', {'id': self.id, 'target': target,
+                                             'dev': dev, 'host': h, 'port': p},
+                              timeout=2.0)
+                    n += 1
+                except Exception:
+                    continue
         return n
 
     def fetch_signal(self, target, peers=None):
+        """取回 target 的全部候选地址，按新旧排序，格式 [(dev, host, port, ts), ...]。
+
+        多个存储节点上的结果会合并去重：不同节点可能在不同时间收到通告，
+        合并后命中率更高（对称 NAT 下每个出口映射不同，多一条候选就多一次机会）。
+        """
         key = record_key('punch:' + target)
         if peers:
             targets = [(None, (h, int(p))) for h, p in peers]
         else:
             targets = self.table.closest(key, K)
+        merged = {}
         for nid, addr in targets:
             try:
                 r = self._rpc(addr, 'sget', {'id': self.id, 'target': target}, timeout=2.0)
-                sig = r.get('signal')
-                if sig:
-                    return (sig[0].decode() if isinstance(sig[0], bytes) else sig[0],
-                            sig[1].decode() if isinstance(sig[1], bytes) else sig[1],
-                            int(sig[2]))
             except Exception:
                 continue
-        return None
+            items = r.get('signals')
+            if not items:
+                one = r.get('signal')
+                items = [one] if one else []
+            for sig in items:
+                try:
+                    dev = sig[0].decode() if isinstance(sig[0], bytes) else sig[0]
+                    host = sig[1].decode() if isinstance(sig[1], bytes) else sig[1]
+                    port = int(sig[2])
+                    ts = int(sig[3]) if len(sig) > 3 else int(time.time())
+                except Exception:
+                    continue
+                if not host or not port:
+                    continue
+                cur = merged.get((dev, host, port))
+                if cur is None or ts > cur:
+                    merged[(dev, host, port)] = ts
+        out = [(k[0], k[1], k[2], v) for k, v in merged.items()]
+        out.sort(key=lambda x: -x[3])
+        return out
 
     def signal_put(self, target, dev, host, port):
         if not target or not dev or not host or not port:
@@ -513,20 +552,35 @@ class DHTNode(object):
         target = target.decode() if isinstance(target, bytes) else target
         dev = dev.decode() if isinstance(dev, bytes) else dev
         host = host.decode() if isinstance(host, bytes) else host
+        now = time.time()
         with self._store_lock:
-            self.signals[target] = (dev, host, int(port), int(time.time()))
+            cur = self.signals.get(target)
+            if cur is None:
+                cur = {}
+                self.signals[target] = cur
+            cur[(dev, host, int(port))] = int(now)
+            # 清过期 + 只留最新的 MAX_SIGNALS 条，防止被刷爆
+            dead = [k for k, ts in cur.items() if now - ts > self.SIGNAL_TTL]
+            for k in dead:
+                cur.pop(k, None)
+            if len(cur) > self.MAX_SIGNALS:
+                keep = sorted(cur.items(), key=lambda kv: -kv[1])[:self.MAX_SIGNALS]
+                self.signals[target] = dict(keep)
         return True
 
     def signal_get(self, target):
+        """返回 [[dev, host, port, ts], ...]，按新旧降序。"""
         target = target.decode() if isinstance(target, bytes) else target
+        now = time.time()
         with self._store_lock:
-            item = self.signals.get(target)
-        if not item:
-            return None
-        dev, host, port, ts = item
-        if time.time() - ts > self.SIGNAL_TTL:
-            return None
-        return [dev.encode(), str(host).encode(), int(port), int(ts)]
+            cur = self.signals.get(target) or {}
+            items = [(k, ts) for k, ts in cur.items() if now - ts <= self.SIGNAL_TTL]
+            dead = [k for k in cur if now - cur[k] > self.SIGNAL_TTL]
+            for k in dead:
+                cur.pop(k, None)
+        items.sort(key=lambda kv: -kv[1])
+        return [[k[0].encode(), str(k[1]).encode(), int(k[2]), int(ts)]
+                for k, ts in items[:self.MAX_SIGNALS]]
 
     # ---- 小流量：attach 登记可达地址，xfer 转发分片（带长度/速率/空闲限制由发送侧控制）
     PEER_TTL = 120

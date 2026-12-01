@@ -212,11 +212,15 @@ class Server(object):
         lock = threading.Lock()
         cooldown = {'until': 0.0}
 
+        failed = {}
+
         def job(host, port):
             try:
                 self.reverse_once(host, port)
+                failed.pop((host, int(port)), None)
             except Exception as e:
                 log.warning('反向拨号失败 %s:%s: %s', host, port, e)
+                failed[(host, int(port))] = time.time()
             finally:
                 with lock:
                     slots['n'] -= 1
@@ -228,18 +232,29 @@ class Server(object):
                 time.sleep(0.2)
                 continue
             try:
-                item = node.fetch_signal(fetch_dev)
+                items = node.fetch_signal(fetch_dev) or []
             except Exception:
-                item = None
-            if not item:
+                items = []
+            if not items:
                 cooldown['until'] = time.time() + interval
                 continue
-            sig_dev, host, port = item
-            log.info('收到反向信令 设备=%s 地址=%s:%d，开始拨号', sig_dev, host, int(port))
-            with lock:
-                slots['n'] += 1
-            threading.Thread(target=job, args=(host, port), daemon=True).start()
-            time.sleep(0.1)
+            # 多候选：按新旧依次尝试，跳过近期已经失败过的地址
+            tried_now = 0
+            for sig_dev, host, port in [(x[0], x[1], x[2]) for x in items]:
+                key = (host, int(port))
+                if key in failed and time.time() - failed[key] < 30:
+                    continue
+                with lock:
+                    if slots['n'] >= count:
+                        break
+                    slots['n'] += 1
+                log.info('收到反向信令 设备=%s 地址=%s:%d（候选 %d 条），开始拨号',
+                         sig_dev, host, int(port), len(items))
+                threading.Thread(target=job, args=(host, port), daemon=True).start()
+                tried_now += 1
+                time.sleep(0.05)
+            if not tried_now:
+                cooldown['until'] = time.time() + interval
 
     def snapshot(self):
         """给状态文件和 HTTP 接口用的运行快照（供 agent 直接读取）。"""
