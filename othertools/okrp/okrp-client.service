@@ -16,7 +16,7 @@ Group=okrp
 WorkingDirectory=/
 
 # 默认 --dir 批量加载；单份配置改成：ExecStart=/usr/bin/okrp cli -c /etc/okrp/ssh.okr
-ExecStart=/usr/bin/okrp cli --dir ${OKRP_CONF} $OKRP_ARGS
+ExecStart=/usr/bin/okrp cli --dir ${OKRP_CONF}
 
 Restart=on-failure
 RestartSec=3

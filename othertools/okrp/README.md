@@ -135,6 +135,8 @@ journalctl -u okrp -f
 
 `okrp.service` 默认 `User=okrp`、`ProtectSystem=strict`、`ReadWritePaths=/run/okrp /var/log/okrp`，因此这两个目录要提前建好并 `chown okrp:okrp`。`okrp-client.service` 用 `--dir ${OKRP_CONF}` 批量加载目录下所有 `.okr`；只有一份配置时把 `ExecStart` 改成 `cli -c /etc/okrp/ssh.okr`。
 
+私钥路径写在 `server.ini` 的 `host_key=/etc/okrp/server.key`，不要塞进 `ExecStart`——systemd 不会把变量按空格拆成多个参数。要加别的命令行参数（如 `--reverse-dev`）用 `systemctl edit okrp` 写 override，覆盖整条 `ExecStart`。
+
 **热重载覆盖范围**：`ip_whitelist`、`crypto_enable`、`crypto_required`、`mux_enable`、`log_level`。改 `bind_addr`/`control_port` 这类监听参数必须 restart，reload 不会动它们（避免已建立的隧道断开）。若新配置写错，reload 只打一条 WARNING 并保留旧配置，服务不中断。
 
 ## 对称 NAT 验证（阶段 5 补做）

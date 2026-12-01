@@ -17,7 +17,7 @@ User=okrp
 Group=okrp
 WorkingDirectory=/
 
-ExecStart=/usr/bin/okrp srv -c ${OKRP_CONF} $OKRP_ARGS
+ExecStart=/usr/bin/okrp srv -c ${OKRP_CONF}
 # srv 支持 SIGHUP：重载 ip_whitelist / crypto_enable / crypto_required / mux_enable / log_level
 ExecReload=/bin/kill -HUP $MAINPID
 
