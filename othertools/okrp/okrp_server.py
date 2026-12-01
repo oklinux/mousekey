@@ -53,6 +53,35 @@ class Server(object):
             raise SystemExit('没有可用的监听地址')
         return socks
 
+    def p2p_listen(self, port):
+        """打洞接入监听：与客户端“同时打开”配合，接受对方主动连上来的连接。"""
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        except OSError:
+            pass
+        try:
+            s.bind(('0.0.0.0', port))
+            s.listen(16)
+        except OSError as e:
+            self.log.warning('P2P 端口 %d 绑定失败: %s', port, e)
+            s.close()
+            return None
+        self.log.info('P2P 打洞监听 0.0.0.0:%d', port)
+
+        def loop():
+            while True:
+                try:
+                    conn, addr = s.accept()
+                except OSError:
+                    break
+                self.log.info('P2P 接入 %s:%d', addr[0], addr[1])
+                threading.Thread(target=self._handle, args=(conn, addr),
+                                 daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        return s
+
     def serve_forever(self):
         socks = self.listen()
         # 每 5 秒回收一次空闲状态

@@ -36,7 +36,11 @@ def cmd_srv(args):
         print('找不到服务端私钥: %s' % key, file=sys.stderr)
         return 2
     setup_log(cfg.get('log_level', 'info')).info('okrp srv %s 启动', VERSION)
-    Server(cfg, key).serve_forever()
+    srv = Server(cfg, key)
+    p2p = getattr(args, 'p2p_port', 0) or int(cfg.get('p2p_port', 0) or 0)
+    if p2p:
+        srv.p2p_listen(p2p)
+    srv.serve_forever()
     return 0
 
 
@@ -103,7 +107,7 @@ def cmd_cli(args):
             return 2
         print('DHT 解析到 %s:%s（设备 %s）' % (addr[0], addr[1], rec.get('dev')))
         confs[0]['link'][1]['addr'] = '%s:%s' % addr
-    run(confs, addr, key)
+    run(confs, addr, key, p2p_port=args.p2p or 0)
     return 0
 
 
@@ -247,6 +251,7 @@ def main(argv=None):
     s = sub.add_parser('srv', help='启动服务端')
     s.add_argument('-c', '--conf', default=DEFAULT_SRV)
     s.add_argument('--key', help='服务端私钥路径')
+    s.add_argument('--p2p-port', type=int, default=0, help='IPv4 打洞监听端口')
     s.set_defaults(func=cmd_srv)
 
     c = sub.add_parser('cli', help='加载隧道配置')
@@ -255,6 +260,7 @@ def main(argv=None):
     c.add_argument('--addr', help='服务端地址 host:port，覆盖配置')
     c.add_argument('--key', help='本机私钥路径')
     c.add_argument('--bootstrap', action='append', help='DHT 引导节点 host:port')
+    c.add_argument('--p2p', type=int, default=0, help='IPv4 打洞端口（与 srv 的 --p2p-port 一致）')
     c.set_defaults(func=cmd_cli)
 
     st = sub.add_parser('status', help='查看隧道状态')

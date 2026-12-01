@@ -76,3 +76,28 @@ sshkey: ssh-ed25519 AAAA... oklinux@g9
 
 `cli` 启动时会先做一次 DHT 查询拿到 `addr`，再走正常握手；指纹比对仍然生效，
 所以即使 DHT 上被投毒也只能让你连不上，不能冒充服务端。
+
+## IPv4 P2P 打洞（阶段 3）
+
+链路顺序：IPv6 直连 → IPv4 P2P → DHT 小流量。P2P 只在控制链路上做引导，不中转流量。
+
+服务端开启打洞端口：
+
+```sh
+okrp srv -c /etc/okrp/server.ini --p2p-port 7910
+# 或 server.ini 里写 p2p_port = 7910
+```
+
+客户端走 P2P：
+
+```sh
+okrp cli -c t.okr --p2p 7910
+```
+
+行为：
+- 先尝试 3 秒内直连 `对端:7910`，成功则链路类型记 `ipv4-direct`；
+- 直连失败则进入同时打开：本机 bind 7910 后主动 connect，同时 accept 对方主动连进来的连接，任一方向成功即用（`ipv4-p2p`）；
+- 两端都是对称 NAT 时大概率失败，按规划降级到 DHT 小流量通道（阶段 4）；
+- 拿到 socket 后仍走原来的 HELLO/ACK 握手，指纹比对不变。
+
+`okrp status` 里 `type` 字段会显示 `tcp` / `ipv4-direct` / `ipv4-p2p`。

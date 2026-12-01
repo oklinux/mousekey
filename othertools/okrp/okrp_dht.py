@@ -183,6 +183,7 @@ class DHTNode(object):
         self.log = log or setup_log('info', 'okrp.dht')
         self.table = RoutingTable(self.id)
         self.store = {}
+        self.signals = {}
         self._store_lock = threading.Lock()
         self._stop = threading.Event()
         self.socks = self._bind(bind, port)
@@ -234,7 +235,7 @@ class DHTNode(object):
                 pass
 
     # ---- 记录
-    def build_record(self, dev, addrs, port, ttl=MAX_STORE_TTL):
+    def build_record(self, dev, addrs, port, ttl=MAX_STORE_TTL, extra=None):
         rec = {'dev': dev,
                'pub': base64.b64encode(self.pub).decode(),
                'addrs': [a for a in addrs if a],
@@ -242,6 +243,8 @@ class DHTNode(object):
                'ts': int(time.time()),
                'ttl': int(ttl),
                'v': DHT_VERSION}
+        if extra:
+            rec.update(extra)
         canon = bencode(rec)
         rec['sig'] = base64.b64encode(ed25519_sign(self.seed, canon)).decode()
         return rec
@@ -372,10 +375,17 @@ class DHTNode(object):
         try:
             if q == 'ping':
                 pass
+            elif q == 'observe':
+                rep['seen'] = [str(_norm_addr(addr)[0]).encode(), int(addr[1])]
             elif q == 'find_node':
                 target = a.get('target') or b'\x00' * 20
                 rep['nodes'] = [[n[0], str(n[1][0]).encode(), int(n[1][1])]
                                 for n in self.table.closest(target, K)]
+            elif q == 'sget':
+                rep['signal'] = self.signal_get(a.get('dev'))
+            elif q == 'sput':
+                ok = self.signal_put(a.get('dev'), a.get('host'), int(a.get('port') or 0))
+                rep['ok'] = 1 if ok else 0
             elif q == 'get':
                 key = a.get('key')
                 raw = self.store_get(key) if key else None
@@ -414,6 +424,58 @@ class DHTNode(object):
     def _own_addr(self):
         return (self.addr[0], self.addr[1])
 
+    # ---- 打洞信令（短 TTL，不做签名：只用于引导两端同时发起 TCP，连接本身仍靠握手验签）
+    SIGNAL_TTL = 60
+
+    def announce_signal(self, dev, host, port, peers=None):
+        """把打洞信令推到 K 个最近节点。"""
+        key = record_key('punch:' + dev)
+        n = 0
+        for nid, addr in (peers or self.table.closest(key, K)):
+            try:
+                self._rpc(addr, 'sput', {'id': self.id, 'dev': dev,
+                                         'host': host, 'port': int(port)}, timeout=2.0)
+                n += 1
+            except Exception:
+                continue
+        return n
+
+    def fetch_signal(self, dev, peers=None):
+        key = record_key('punch:' + dev)
+        for nid, addr in (peers or self.table.closest(key, K)):
+            try:
+                r = self._rpc(addr, 'sget', {'id': self.id, 'dev': dev}, timeout=2.0)
+                sig = r.get('signal')
+                if sig:
+                    return (sig[1].decode() if isinstance(sig[1], bytes) else sig[1],
+                            int(sig[2]))
+            except Exception:
+                continue
+        return None
+
+    def signal_put(self, dev, host, port):
+        if not dev or not host or not port:
+            return False
+        if isinstance(dev, bytes):
+            dev = dev.decode()
+        if isinstance(host, bytes):
+            host = host.decode()
+        with self._store_lock:
+            self.signals[dev] = (host, int(port), int(time.time()))
+        return True
+
+    def signal_get(self, dev):
+        if isinstance(dev, bytes):
+            dev = dev.decode()
+        with self._store_lock:
+            item = self.signals.get(dev)
+        if not item:
+            return None
+        host, port, ts = item
+        if time.time() - ts > self.SIGNAL_TTL:
+            return None
+        return [dev.encode(), str(host).encode(), int(port), int(ts)]
+
     # ---- 迭代查找
     def _walk(self, target, want='get', key=None, per_round=6):
         """返回 {'nodes':..., 'values':[raw...]}。"""
@@ -440,6 +502,16 @@ class DHTNode(object):
                 break
         return {'values': values, 'nodes': self.table.closest(target, K)}
 
+    def observe(self, addr):
+        r = self._rpc(addr, 'observe', {'id': self.id}, timeout=2.0)
+        seen = r.get('seen')
+        if not seen:
+            raise ValueError('节点没有返回观察地址')
+        host, port = seen[0], int(seen[1])
+        if isinstance(host, bytes):
+            host = host.decode()
+        return (host, port)
+
     def bootstrap(self, peers):
         """peers: [(host, port), ...]；返回可用节点数。"""
         ok = 0
@@ -456,8 +528,8 @@ class DHTNode(object):
                 pass
         return ok
 
-    def publish(self, dev, addrs, port, ttl=MAX_STORE_TTL, hops=1):
-        rec = self.build_record(dev, addrs, port, ttl)
+    def publish(self, dev, addrs, port, ttl=MAX_STORE_TTL, hops=1, extra=None):
+        rec = self.build_record(dev, addrs, port, ttl, extra)
         key = record_key(dev)
         raw = bencode(rec)
         self.store_put(key, raw)
