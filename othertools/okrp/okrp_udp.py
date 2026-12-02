@@ -142,49 +142,61 @@ def _start_keepalive(sock, host, port, log, interval=18.0):
 
 
 # ---------------------------------------------------------------- 打洞
-def udp_punch(sock, cands, duration=60.0, log=None, gap=0.25):
+def udp_punch(sock, cands, duration=60.0, log=None, gap=1.0,
+              batch=4, grow=2.0, max_cands=12):
     """双向往候选地址发 PUNCH，收到任何来自候选的包即打通。
 
     实测这对网络 UDP 是对称型里的"端口固定"一类：STUN 报的端口就是真实
     端口，只要两端都先发一次，NAT 就会放行对方回包。所以这里不需要猜端口，
     只需要"双方都发、持续发"。
+
+    候选分批展开，不要一次铺满：先打最可能的 batch 条，每 grow 秒多加
+    batch 条，最多 max_cands 条；每轮之间 sleep gap 秒。
+
+    老版本这里没有节流，循环是"21 条候选全发 → recvfrom 0.3 秒超时 →
+    21 条再发一遍"，实测持续 75 pps，对端路由器上同时挂着 21 条永远不会
+    命中的映射，纯空转。
     """
     log = log or (lambda _m: None)
     cands = [(str(h), int(p)) for h, p in cands if h and p]
     if not cands:
         raise ValueError('UDP 打洞没有候选地址')
-    log('UDP 打洞 %d 条候选：%r' % (len(cands), cands))
-    sock.settimeout(0.3)
-    end = time.time() + duration
+    # 候选是累积列表，新通告的追加在末尾，所以取尾部——取头部等于永远
+    # 试最旧的映射，对端端口早就变了，扫满 40 秒也不可能命中。
+    cands = cands[-max_cands:]
+    log('UDP 打洞 %d 条候选（分 %d 批展开）：%r'
+        % (len(cands), max(1, (len(cands) + batch - 1) // batch), cands))
     probe = _pack(T_PUNCH, 0, 0, b'punch')
+    sock.settimeout(0.2)
+    end = time.time() + duration
+    t0 = time.time()
     got = None
-    while time.time() < end:
-        for hp in cands:
+    while time.time() < end and got is None:
+        n = batch * (1 + int((time.time() - t0) // grow))
+        for hp in cands[:min(n, len(cands))]:
             try:
                 sock.sendto(probe, hp)
             except OSError:
                 pass
-        try:
-            data, addr = sock.recvfrom(2048)
-        except socket.timeout:
-            continue
-        except OSError:
-            break
-        pkt = _unpack(data)
-        if not pkt:
-            continue
-        ftype, seq, ack, payload = pkt
-        if ftype == T_PUNCH:
+        deadline = time.time() + gap
+        while time.time() < deadline:
             try:
-                sock.sendto(_pack(T_PUNCH, 0, 0, b'punch'), addr)
+                data, addr = sock.recvfrom(2048)
+            except socket.timeout:
+                continue
             except OSError:
-                pass
-            got = addr
-            log('UDP 打洞成功 对端 %s:%d' % (addr[0], addr[1]))
-            break
-        if bytearray(data[:4]) == bytearray(b'OKRP'):
-            got = addr
-            break
+                break
+            pkt = _unpack(data)
+            if not pkt:
+                continue
+            if pkt[0] == T_PUNCH or bytearray(data[:4]) == bytearray(b'OKRP'):
+                try:
+                    sock.sendto(probe, addr)
+                except OSError:
+                    pass
+                got = addr
+                log('UDP 打洞成功 对端 %s:%d' % (addr[0], addr[1]))
+                break
     if not got:
         raise socket.timeout('UDP 打洞 %d 秒内未收到对端' % int(duration))
     try:
@@ -267,8 +279,9 @@ class UdpStream(object):
             elif ftype == T_FIN:
                 self._die(None)
                 return
-            elif ftype == T_PUNCH:
-                self._send_raw(T_PUNCH, 0, 0, b'punch')
+            # 收到 PUNCH 绝对不要再回 PUNCH：对端打洞阶段会重发 PUNCH，
+            # 一回应就形成两端互拍的死循环（实测 62 秒 5 万包、800 pps）。
+            # 流已建立，PUNCH 只是残留包，丢掉即可。
 
     def _on_ack(self, ack):
         with self.cond:
@@ -368,6 +381,23 @@ class UdpStream(object):
             take = bytes(self.buf[:n])
             del self.buf[:n]
             return take
+
+    def wait_data(self, timeout):
+        """等第一个字节到达，不消费。
+
+        打洞打通 ≠ 有人在用这条通道。客户端会先把洞打出来预热，等本地
+        ssh 连进来才发握手；这中间可能隔着几十秒。服务端如果一接入就去
+        recv 握手，12 秒就超时关流，客户端那条预热通道白打，两边进入
+        "打洞→超时→再打洞"的空转。这里先挂住等数据，超时才放弃。
+        """
+        deadline = time.time() + timeout
+        with self.cond:
+            while not self.buf and not self.closed:
+                left = deadline - time.time()
+                if left <= 0:
+                    return False
+                self.cond.wait(min(left, 1.0))
+            return bool(self.buf)
 
     def recv_into(self, buf):
         d = self.recv(len(buf))

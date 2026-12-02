@@ -275,16 +275,21 @@ class Server(object):
         """UDP 打洞服务：STUN 拿映射 → 通告 → 与客户端双向互发。
 
         TCP 那条已验证走不通（映射端口随目标变，扫描无解），这里用 UDP：
-        映射端口固定，双方互发一遍即通。每成功接一条就换一个新 socket 继续。
+        映射端口固定，双方互发一遍即通。
+
+        重开下一轮时沿用原本地端口，NAT 映射不变，客户端不必重新打洞。
         """
         from okrp_udp import discover_stun_udp, udp_punch, UdpStream
+        lport = 0
+        tried = {}            # 候选指纹 -> 上次开打时刻
         while True:
             try:
-                sock, mapping = discover_stun_udp(log=self.log.info)
+                sock, mapping = discover_stun_udp(lport=lport, log=self.log.info)
             except Exception as e:
                 self.log.debug('UDP STUN 不可用: %s', e)
                 time.sleep(8)
                 continue
+            lport = sock.getsockname()[1]
             ch.mapping = mapping
             self.log.info('UDP 映射 %s:%d，等待客户端', mapping[0], mapping[1])
             while True:
@@ -296,21 +301,53 @@ class Server(object):
                     items = ch.collect()
                 except Exception:
                     items = []
-                cands = [(h, int(p)) for _d, h, p, _t in items if h != mapping[0]]
+                # 按通告时间倒序，只试最新几个端口：候选里塞着一堆历史映射
+                # 端口，对端现在的端口只会出现在最新那条通告里，全扫描一遍
+                # 等于把 NAT 表和 40 秒时间都白花。
+                items = sorted(items, key=lambda x: (x[3] or 0), reverse=True)
+                cands = [(h, int(p)) for _d, h, p, _t in items if h != mapping[0]][:4]
+                # 认准已经连上过的那个公网 IP：公共 tracker/DHT 的同一个
+                # swarm 里混着几十个别家地址，它们永远不会回应，全试一遍
+                # 就是每轮 13 个目的端口、9 pps 的纯空转。打通一次之后只
+                # 跟这个 IP 的历史端口打交道，候选立刻从 13 条降到 1~3 条。
+                known = getattr(self, '_peer_ip', None)
+                if known:
+                    narrowed = [c for c in cands if c[0] == known]
+                    if narrowed:
+                        cands = narrowed
                 if not cands:
                     time.sleep(2)
                     continue
+                # 同一批候选 60 秒内只打一次。公共 DHT/tracker 里混着大量
+                # 别人的地址，它们永远不会回应；不做这个去重，服务端就会
+                # 拿着同一批死地址一轮接一轮扫 40 秒，纯空转。
+                key = tuple(sorted(cands))
+                if tried.get(key, 0) + 60 > time.time():
+                    time.sleep(2)
+                    continue
+                tried[key] = time.time()
+                if len(tried) > 64:
+                    cut = time.time() - 300
+                    for k in [k for k, v in tried.items() if v < cut]:
+                        tried.pop(k, None)
                 try:
                     peer = udp_punch(sock, cands, duration=40.0, log=self.log.info)
                 except Exception as e:
                     self.log.debug('UDP 打洞本轮未成: %s', e)
                     continue
                 stream = UdpStream(sock, peer, log=self.log.info)
+                if getattr(self, '_peer_ip', None) != peer[0]:
+                    self._peer_ip = peer[0]
+                    self._peer_ip_ts = time.time()
                 self.log.info('UDP 打洞接入 %s:%d', peer[0], peer[1])
                 with self.lock:
                     self.tcp_punch_ok += 1
-                threading.Thread(target=self._handle, args=(stream, peer),
-                                 daemon=True).start()
+                # 挂到线程里等数据，主循环立刻回去接下一个洞。
+                # 一条 UdpStream 被 connect 锁死到一个对端，没法复用给别的
+                # 客户端；但也不能在主循环里等握手——客户的预热通道可能几十
+                # 秒后才迎来本地连接，主循环一卡，后面所有 PUNCH 都打不进来。
+                threading.Thread(target=self._wait_and_handle,
+                                 args=(stream, peer), daemon=True).start()
                 break
             time.sleep(1)
 
@@ -660,6 +697,27 @@ class Server(object):
             raise ValueError('服务端要求加密，但客户端未启用')
         conn.settimeout(None)
         return Link(conn, cipher), hello
+
+    def _wait_and_handle(self, stream, peer, timeout=280):
+        """等这条通道真的被用起来，再进握手。
+
+        打洞打通不等于有人在用：客户端会先把洞打出来预热，等本地 ssh 连
+        进来才发握手，中间可能隔着几十秒。这中间不能去 recv 握手（12 秒
+        就超时会白打一次），也不能把主循环卡住。
+        """
+        try:
+            if not stream.wait_data(timeout):
+                self.log.info('UDP 通道 %s:%d %d 秒无人使用，丢弃',
+                              peer[0], peer[1], int(timeout))
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                return
+        except Exception as e:
+            self.log.debug('等待 UdpStream 数据出错: %s', e)
+            return
+        self._handle(stream, peer)
 
     def _handle(self, conn, addr, on_fail=None):
         self.log.debug('接入 %s:%d', addr[0], addr[1])

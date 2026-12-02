@@ -1004,10 +1004,24 @@ class PunchChannel(object):
 
         tracker 的地址单独放着不去频次过滤——swarm 里本来就只有一两条。
         """
-        tr = [(h, int(p)) for _d, h, p, _t in (self._tr_cands or [])
-              if (h, int(p)) not in self._bad_peers]
-        dh = [(h, int(p)) for _d, h, p, _t in (self._bt_cands or [])
-              if (h, int(p)) not in self._bad_peers]
+        # 只认最近的通告：候选是累积的，两小时前对端的映射端口早变了，
+        # 一直留着会让服务端每轮都向一堆死端口扫 40 秒，纯空转。
+        now = time.time()
+        live = getattr(self, 'cand_ttl', 120.0)
+
+        def fresh(items):
+            out = []
+            for _d, h, p, ts in (items or []):
+                k = (h, int(p))
+                if k in self._bad_peers:
+                    continue
+                if ts and now - ts > live:
+                    continue
+                out.append(k)
+            return out
+
+        tr = fresh(self._tr_cands)
+        dh = fresh(self._bt_cands)
         out, seen = [], set()
         for k in tr + freq_filter(dh):
             if k not in seen:
