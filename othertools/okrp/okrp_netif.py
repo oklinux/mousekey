@@ -163,6 +163,42 @@ def local_ipv4(exclude_gnb=True):
     return out
 
 
+def public_v6(exclude_gnb=True):
+    """本机可用于直连的公网 IPv6。
+
+    排除 link-local（fe80）、ULA（fc/fd）、回环、NAT64 合成段（64:ff9b）。
+    IPv6 没有 NAT，拿到全局地址就是可达地址，优先于任何打洞。
+    """
+    out = []
+    try:
+        with open('/proc/net/if_inet6') as f:
+            rows = f.read().splitlines()
+    except (OSError, IOError):
+        return out
+    for line in rows:
+        p = line.split()
+        if len(p) < 6:
+            continue
+        raw = p[0]
+        try:
+            addr = socket.inet_ntop(socket.AF_INET6, bytes.fromhex(raw))
+        except (ValueError, OSError):
+            continue
+        low = addr.lower()
+        if (low.startswith('fe80') or low.startswith('fc') or low.startswith('fd')
+                or low in ('::1', '::') or low.startswith('64:ff9b')):
+            continue
+        if exclude_gnb:
+            try:
+                if any(it['addr'] == addr and it['gnb'] for it in list_ifaces()):
+                    continue
+            except Exception:
+                pass
+        if addr not in out:
+            out.append(addr)
+    return out
+
+
 def describe(extra=None):
     """给日志用的一行摘要。"""
     parts = []

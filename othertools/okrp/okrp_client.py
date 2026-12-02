@@ -268,8 +268,61 @@ class Tunnel(object):
                 self.log.debug('预热打洞未成: %s', e)
             time.sleep(interval)
 
+    def _try_ipv6(self, host, port):
+        """IPv6 直连优先：无 NAT，能连就连，比任何打洞都稳。
+
+        命中条件是 addr 本身是 IPv6 字面量，或者域名解析出 AAAA。本机没有
+        全局 IPv6 时直接跳过，不浪费时间。
+        """
+        try:
+            from okrp_netif import public_v6
+        except Exception:
+            return None
+        if ':' in host:
+            targets = [(host, port)]
+        else:
+            if not public_v6():
+                return None
+            try:
+                infos = socket.getaddrinfo(host, port, socket.AF_INET6,
+                                           socket.SOCK_STREAM)
+            except socket.gaierror:
+                return None
+            targets = []
+            for i in infos:
+                a = i[4][0]
+                if a.lower().startswith('fe80'):
+                    continue
+                if (a, port) not in targets:
+                    targets.append((a, port))
+        for h, p in targets:
+            try:
+                s = socket.create_connection((h, p), self.timeout)
+            except OSError as e:
+                self.log.debug('IPv6 直连 %s:%d 失败: %s', h, p, e)
+                continue
+            s.settimeout(self.timeout)
+            self.log.info('IPv6 直连 %s:%d', h, p)
+            return s
+        return None
+
     def connect_backend(self):
         host, port = self.addr
+        # 第一顺位：IPv6
+        if self.transport is None:
+            sock = self._try_ipv6(host, port)
+            if sock is not None:
+                try:
+                    link = self._handshake(sock)
+                    self.link_type = 'ipv6'
+                    self.log.info('IPv6 直连建立 link_type=ipv6')
+                    return link
+                except Exception as e:
+                    self.log.debug('IPv6 直连握手失败: %s', e)
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
         if self.transport is not None:
             self.link_type = 'dht-small'
             sock = self.transport() if callable(self.transport) else self.transport

@@ -90,6 +90,24 @@ class Server(object):
             return None
         socks = []
         for p in ports:
+            # 优先双栈：IPv6 没有 NAT，客户端可以直接连过来，比打洞可靠得多
+            s = None
+            try:
+                s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+                s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                s.bind(('::', p))
+                s.listen(16)
+                s.setblocking(False)
+                socks.append(s)
+                continue
+            except OSError:
+                if s:
+                    s.close()
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
