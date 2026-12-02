@@ -7,7 +7,9 @@ import base64
 import json
 import logging
 import os
+import shutil
 import socket
+import subprocess
 import sys
 import time
 
@@ -485,6 +487,201 @@ def cmd_lookup(args):
     return 0
 
 
+
+# ---------------------------------------------------------------- 配置生成与安装
+LINK_TPL = """# okrp 客户端配置，okrp cli --make 生成
+[link]
+name = %(name)s
+addr = %(addr)s
+dev = %(dev)s
+crypto = 1
+mux = 1
+
+[port]
+name = ssh
+fport = %(fport)d
+lport = %(lport)d
+"""
+
+SRV_TPL = """# okrp 服务端配置，okrp srv --make 生成
+log_level = %(log_level)s
+bind_addr = ::,0.0.0.0
+control_port = %(port)d
+dev = %(dev)s
+dht_enable = 1
+dht_allow_small_traffic = 1
+crypto_enable = 1
+crypto_required = 0
+mux_enable = 1
+%(extra)s"""
+
+UNIT_CLI = """[Unit]
+Description=okrp tunnel client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+%(user)sExecStart=/usr/bin/okrp cli -c %(conf)s --key %(key)s
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+UNIT_SRV = """[Unit]
+Description=okrp tunnel server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+%(user)sExecStart=/usr/bin/okrp srv -c %(conf)s --key %(key)s
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _emit(path, text, force=False):
+    if not path:
+        sys.stdout.write(text)
+        return 0
+    p = os.path.expanduser(path)
+    if os.path.exists(p) and not force:
+        print('已存在，未覆盖：%s（加 --force 覆盖）' % p, file=sys.stderr)
+        return 1
+    d = os.path.dirname(os.path.abspath(p))
+    if d and not os.path.isdir(d):
+        os.makedirs(d)
+    with open(p, 'w') as f:
+        f.write(text)
+    print('已写入 %s' % p)
+    return 0
+
+
+def cmd_make_cli(args):
+    """生成客户端 .okr 配置。"""
+    text = LINK_TPL % {
+        'name': args.srv_dev or 'srv',
+        'addr': args.addr or '127.0.0.1:7711',
+        'dev': args.dev or socket.gethostname(),
+        'fport': args.fport,
+        'lport': args.lport,
+    }
+    return _emit(args.out, text, args.force)
+
+
+def cmd_make_srv(args):
+    """生成服务端 server.ini 配置。"""
+    extra = ''
+    if args.dht_bootstrap:
+        extra += 'dht_bootstrap = %s\n' % args.dht_bootstrap
+    if args.tcp_relay:
+        extra += 'tcp_relay = %s\n' % args.tcp_relay
+    text = SRV_TPL % {
+        'log_level': args.log_level or 'info',
+        'port': args.port,
+        'dev': args.dev or socket.gethostname(),
+        'extra': extra,
+    }
+    return _emit(args.out, text, args.force)
+
+
+def _root_or_die():
+    if os.geteuid() != 0:
+        print('安装需要 root，请用 sudo 执行', file=sys.stderr)
+        return False
+    return True
+
+
+def _install(conf, key, unit_name, unit_text, user, dry):
+    """把配置和私钥装到 /etc/okrp，写 systemd unit 并启用。"""
+    conf = os.path.expanduser(conf or '')
+    key = os.path.expanduser(key or '')
+    if not conf or not os.path.isfile(conf):
+        print('找不到配置：%s' % (conf or '(空)'), file=sys.stderr)
+        return 2
+    dst_dir = '/etc/okrp'
+    dst_conf = os.path.join(dst_dir, os.path.basename(conf))
+    dst_key = os.path.join(dst_dir, 'host.key' if unit_name.endswith('okrp')
+                            else 'client.key')
+    if key:
+        dst_key = os.path.join(dst_dir, os.path.basename(key))
+    unit_path = '/etc/systemd/system/%s.service' % unit_name
+    body = unit_text % {'user': ('User=%s\n' % user) if user else '',
+                        'conf': dst_conf, 'key': dst_key}
+
+    if dry:
+        print('[dry-run] 创建目录 %s' % dst_dir)
+        print('[dry-run] %s -> %s' % (conf, dst_conf))
+        if key:
+            print('[dry-run] %s -> %s' % (key, dst_key))
+        print('[dry-run] 写入 %s' % unit_path)
+        print(body)
+        return 0
+
+    if not _root_or_die():
+        return 1
+    if not os.path.isdir(dst_dir):
+        os.makedirs(dst_dir, 0o755)
+    shutil.copyfile(conf, dst_conf)
+    os.chmod(dst_conf, 0o600)
+    print('配置 -> %s' % dst_conf)
+    if key and os.path.isfile(key):
+        shutil.copyfile(key, dst_key)
+        os.chmod(dst_key, 0o600)
+        print('私钥 -> %s' % dst_key)
+    elif key:
+        print('警告：私钥不存在 %s，unit 里仍按该路径引用' % key, file=sys.stderr)
+    with open(unit_path, 'w') as f:
+        f.write(body)
+    os.chmod(unit_path, 0o644)
+    print('unit -> %s' % unit_path)
+    for cmd in (['systemctl', 'daemon-reload'],
+                ['systemctl', 'enable', '--now', unit_name]):
+        try:
+            rc = subprocess.call(cmd)
+            print('%s -> %d' % (' '.join(cmd), rc))
+        except OSError as e:
+            print('执行 %s 失败：%s' % (' '.join(cmd), e), file=sys.stderr)
+    return 0
+
+
+def _ensure_user(name):
+    if not name or name == 'root':
+        return
+    try:
+        if subprocess.call(['id', '-u', name],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL) == 0:
+            return
+        subprocess.call(['useradd', '--system', '--no-create-home',
+                         '--shell', '/usr/sbin/nologin', name])
+        print('已创建系统用户 %s' % name)
+    except OSError as e:
+        print('创建用户 %s 失败：%s' % (name, e), file=sys.stderr)
+
+
+def cmd_inst_cli(args):
+    key = args.key or DEFAULT_KEY
+    return _install(args.conf, key, 'okrp-client', UNIT_CLI,
+                    args.user or '', args.dry_run)
+
+
+def cmd_inst_srv(args):
+    if not args.dry_run and _root_or_die() and args.user:
+        _ensure_user(args.user)
+    key = args.key or os.path.join(os.path.dirname(args.conf), 'host.key')
+    return _install(args.conf, key, 'okrp', UNIT_SRV,
+                    args.user or '', args.dry_run)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='okrp', description='okrp %s' % VERSION)
     sub = ap.add_subparsers(dest='cmd')
@@ -495,6 +692,17 @@ def main(argv=None):
     s.add_argument('--p2p-port', default='',
                    help='IPv4 打洞监听端口，支持 "7710" 或区间 "7710-7725"')
     s.add_argument('--dht-small', action='store_true', help='启用 DHT 小流量接收通道')
+    s.add_argument('--make', action='store_true', help='生成服务端配置模板')
+    s.add_argument('-o', '--out', help='--make 输出路径，缺省打印到 stdout')
+    s.add_argument('--force', action='store_true', help='--make 覆盖已存在文件')
+    s.add_argument('--dev', default='', metavar='DEV', help='--make 设备名')
+    s.add_argument('--port', type=int, default=7711, help='--make 控制端口')
+    s.add_argument('--log-level', default='info', help='--make 日志级别')
+    s.add_argument('--dht-bootstrap', default='', help='--make DHT 引导节点')
+    s.add_argument('--tcp-relay', default='', help='--make relay 地址')
+    s.add_argument('--inst', action='store_true', help='安装为 systemd 服务')
+    s.add_argument('--user', default='okrp', help='--inst 运行用户')
+    s.add_argument('--dry-run', action='store_true', help='--inst 只打印不执行')
     s.add_argument('--reverse-dev', default='', metavar='DEV',
                    help='反向拨号：从 DHT 取该设备的反向地址并主动拨入')
     s.set_defaults(func=cmd_srv)
@@ -510,6 +718,16 @@ def main(argv=None):
     c.add_argument('--dht-small', action='store_true', help='用 DHT 小流量通道承载控制帧')
     c.add_argument('--tcp-relay', default='', metavar='HOST:PORT',
                    help='TCP 映射发现与同时打开的 relay 地址，启用后优先用 TCP 打洞直连')
+    c.add_argument('--make', action='store_true', help='生成客户端配置模板')
+    c.add_argument('-o', '--out', help='--make 输出路径，缺省打印到 stdout')
+    c.add_argument('--force', action='store_true', help='--make 覆盖已存在文件')
+    c.add_argument('--srv-dev', default='', metavar='DEV', help='--make 服务端设备名')
+    c.add_argument('--dev', default='', metavar='DEV', help='--make 本机设备名')
+    c.add_argument('--fport', type=int, default=10022, help='--make 本地监听端口')
+    c.add_argument('--lport', type=int, default=22, help='--make 远端端口')
+    c.add_argument('--inst', action='store_true', help='安装为 systemd 服务')
+    c.add_argument('--user', default='', help='--inst 运行用户')
+    c.add_argument('--dry-run', action='store_true', help='--inst 只打印不执行')
     c.add_argument('--reverse', type=int, default=0, metavar='PORT',
                    help='反向拨号：本机监听该端口等 srv 拨入，并把地址通告到 DHT')
     c.set_defaults(func=cmd_cli)
@@ -571,6 +789,16 @@ def main(argv=None):
     v.set_defaults(func=lambda a: print('okrp %s' % VERSION) or 0)
 
     args = ap.parse_args(argv)
+    if args.cmd == 'cli':
+        if getattr(args, 'make', False):
+            return cmd_make_cli(args)
+        if getattr(args, 'inst', False):
+            return cmd_inst_cli(args)
+    elif args.cmd == 'srv':
+        if getattr(args, 'make', False):
+            return cmd_make_srv(args)
+        if getattr(args, 'inst', False):
+            return cmd_inst_srv(args)
     if not getattr(args, 'func', None):
         ap.print_help()
         return 1

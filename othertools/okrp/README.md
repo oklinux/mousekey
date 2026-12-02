@@ -29,8 +29,9 @@
 | 6.1 | IPv6 优先：链路顺序改为 IPv6 直连 → UDP 打洞 → TCP → DHT，服务端 p2p 双栈 | 完成 |
 | 6.2 | 打洞节流：候选分批展开 + 轮间隔，服务端接入后守流不换 socket，消除空转 | 完成 |
 | 6.3~6.9 | 空转根治：候选取最新、同批不重扫、按已知对端收窄、只打最新 4 个端口、去掉 PUNCH 乒乓、握手等数据线程化 | 完成 |
+| 7.0 | 配置生成与安装：`--make` 生成配置、`--inst` 装成 systemd 服务 | 完成 |
 
-当前版本 **0.6.9**。
+当前版本 **0.7.0**。
 
 ## 用法
 
@@ -398,6 +399,36 @@ lport = 22
 - 直连握手失败会立刻回落到原来的打洞路径，不影响现有可用链路。
 
 注意：v6 直连要求两端都具备全球 IPv6。一端只有 NAT64 合成地址时该端仍走 UDP 打洞。
+
+## 配置生成与安装（阶段 7.0）
+
+不用再手写 `.okr` 和 `server.ini`。
+
+```sh
+# 客户端配置：打印到屏幕
+okrp cli --make --srv-dev g9 --addr 10.80.0.9:7711 --dev g2
+
+# 写到文件（已存在不覆盖，--force 才覆盖）
+okrp cli --make -o /root/g9.okr --srv-dev g9 --addr 10.80.0.9:7711 --fport 10022 --lport 22
+
+# 服务端配置
+okrp srv --make -o /tmp/server.ini --dev g9srv --port 7711 \
+  --dht-bootstrap 47.236.139.20:9301 --tcp-relay stun
+
+# 装成 systemd 服务（先看要做什么）
+sudo okrp cli --inst -c /root/g9.okr --key /root/.ssh/id_ed25519 --dry-run
+sudo okrp cli --inst -c /root/g9.okr --key /root/.ssh/id_ed25519
+sudo okrp srv --inst -c /tmp/server.ini --key /etc/okrp/host.key --user okrp
+```
+
+`--inst` 做的事：配置私钥复制到 `/etc/okrp/`（0600）、写
+`/etc/systemd/system/okrp-client.service`（或 `okrp.service`）、
+`daemon-reload`、`enable --now`。服务端 `--inst` 会顺便创建系统用户 `okrp`。
+`--dry-run` 只打印将要执行的动作，不落盘。
+
+生成的客户端配置字段：`[link]` 里 `name`/`addr`/`dev`/`crypto`/`mux`，
+`[port]` 里 `fport`（本地监听）/`lport`（远端端口）。生成后会立刻用
+`load_okr` 读回验证过，格式与手工写的一致。
 
 ## 打洞空转治理（阶段 6.2~6.9）
 
