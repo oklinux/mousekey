@@ -17,7 +17,7 @@ import struct
 import threading
 import time
 
-from okrp_common import (ed25519_sign, ed25519_verify, setup_log,
+from okrp_common import (ed25519_sign, ed25519_verify, setup_log, var_dir,
                           read_state_file, write_state_file)
 
 K = 8                  # 每个桶最多节点
@@ -766,14 +766,20 @@ class DHTNode(object):
 
     def save_state(self, limit=400):
         try:
-            write_state_file(self.state_name(),
-                             {'v': 1, 'nodes': self.table.snapshot()[:limit]})
-            return True
+            ok = write_state_file(self.state_name(),
+                                  {'v': 1, 'nodes': self.table.snapshot()[:limit]},
+                                  base=var_dir())
         except Exception:
-            return False
+            ok = False
+        if not ok and not getattr(self, '_save_warned', False):
+            # 写不进去就等于缓存失效，必须说出来（通常是 systemd ProtectSystem
+            # 没给 /var/lib/okrp 开写权限），不能静默
+            self._save_warned = True
+            self.log.warning('DHT 路由缓存写入失败：%s 不可写' % var_dir())
+        return ok
 
     def load_state(self):
-        data = read_state_file(self.state_name())
+        data = read_state_file(self.state_name(), base=var_dir())
         if not data:
             return 0
         return self.table.restore(data.get('nodes'))

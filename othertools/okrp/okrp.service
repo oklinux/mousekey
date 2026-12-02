@@ -31,7 +31,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=read-only
-ReadWritePaths=/run/okrp /var/log/okrp
+ReadWritePaths=/run/okrp /var/lib/okrp /var/log/okrp
 
 [Install]
 WantedBy=multi-user.target

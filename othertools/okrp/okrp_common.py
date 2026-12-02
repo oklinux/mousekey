@@ -353,7 +353,7 @@ def now():
     return int(time.time())
 
 
-VERSION = '0.4.8'
+VERSION = '0.4.10'
 
 
 def state_dir():
@@ -369,9 +369,25 @@ def state_dir():
     return os.path.expanduser('~/.okrp')
 
 
-def write_state_file(name, data):
+def var_dir():
+    """持久目录：放需要跨重启保留的状态（DHT 路由表等）。
+
+    /run 是 tmpfs，重启即失，运行时状态放那里没问题，但缓存必须落盘。
+    """
+    for d in ('/var/lib/okrp', os.path.expanduser('~/.okrp')):
+        try:
+            if not os.path.isdir(d):
+                os.makedirs(d, 0o700)
+            if os.access(d, os.W_OK):
+                return d
+        except OSError:
+            continue
+    return os.path.expanduser('~/.okrp')
+
+
+def write_state_file(name, data, base=None):
     """原子写状态文件，权限 0600（内含设备名、端口、字节数等运行信息）。"""
-    d = state_dir()
+    d = base or state_dir()
     tmp = os.path.join(d, '.%s.tmp' % name)
     try:
         with open(tmp, 'w') as f:
@@ -383,8 +399,8 @@ def write_state_file(name, data):
         return False
 
 
-def read_state_file(name):
-    d = state_dir()
+def read_state_file(name, base=None):
+    d = base or state_dir()
     try:
         with open(os.path.join(d, name), 'r') as f:
             return json.load(f)
