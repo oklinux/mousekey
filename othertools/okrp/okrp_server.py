@@ -214,11 +214,15 @@ class Server(object):
         只有一方发的话，入向 SYN 到不了对方的 SYN_SENT socket，NAT 也不会
         为一条无人发起的新四元组开口子。
         """
-        from okrp_tcpstun import PunchChannel, punch
+        from okrp_tcpstun import PunchChannel, punch, punch_loop
         ch = PunchChannel(self.seed, self.pub, peers, dev, relay, log=self.log,
-                          relay_pub=relay_pub, relay_port=relay_port, retry=4)
+                          relay_pub=relay_pub, relay_port=relay_port, retry=4,
+                          is_server=True)
         self.log.info('TCP 打洞就绪 本地端口 %d 公网映射 %s:%d（设备 %s）',
                       ch.lport, ch.mapping[0], ch.mapping[1], dev)
+        if ch.bt_mode:
+            self._serve_bt_punch(ch, dev)
+            return
         recent = {}
         while True:
             try:
@@ -248,6 +252,117 @@ class Server(object):
                 threading.Thread(target=self._handle, args=(conn, (host, int(port))),
                                  daemon=True).start()
             time.sleep(interval)
+
+    def _serve_udp_punch(self, ch, dev):
+        """UDP 打洞服务：STUN 拿映射 → 通告 → 与客户端双向互发。
+
+        TCP 那条已验证走不通（映射端口随目标变，扫描无解），这里用 UDP：
+        映射端口固定，双方互发一遍即通。每成功接一条就换一个新 socket 继续。
+        """
+        from okrp_udp import discover_stun_udp, udp_punch, UdpStream
+        while True:
+            try:
+                sock, mapping = discover_stun_udp(log=self.log.info)
+            except Exception as e:
+                self.log.debug('UDP STUN 不可用: %s', e)
+                time.sleep(8)
+                continue
+            ch.mapping = mapping
+            self.log.info('UDP 映射 %s:%d，等待客户端', mapping[0], mapping[1])
+            while True:
+                try:
+                    ch.publish(dev)
+                except Exception:
+                    pass
+                try:
+                    items = ch.collect()
+                except Exception:
+                    items = []
+                cands = [(h, int(p)) for _d, h, p, _t in items if h != mapping[0]]
+                if not cands:
+                    time.sleep(2)
+                    continue
+                try:
+                    peer = udp_punch(sock, cands, duration=40.0, log=self.log.info)
+                except Exception as e:
+                    self.log.debug('UDP 打洞本轮未成: %s', e)
+                    continue
+                stream = UdpStream(sock, peer, log=self.log.info)
+                self.log.info('UDP 打洞接入 %s:%d', peer[0], peer[1])
+                with self.lock:
+                    self.tcp_punch_ok += 1
+                threading.Thread(target=self._handle, args=(stream, peer),
+                                 daemon=True).start()
+                break
+            time.sleep(1)
+
+    def _serve_bt_punch(self, ch, dev):
+        """零基础设施模式：常驻监听 + 持续向客户端映射发 SYN。
+
+        公共 DHT 里混着投毒/爬取地址，它们会在通告端口上监听，普通 connect
+        就能连上但过不了 HELLO 验签。把这类地址拉黑 10 分钟，避免每轮都被
+        它们抢先返回、打断对真实客户端的 SYN 重传。
+        """
+        from okrp_tcpstun import simultaneous_open, freq_filter
+        if getattr(self, 'udp_mode', True):
+            return self._serve_udp_punch(ch, dev)
+        bad = {}
+        first_seen = {}
+        closed = [False]
+
+        def on_fail(addr):
+            bad[(addr[0], int(addr[1]))] = time.time() + 600
+
+        def fresh():
+            now = time.time()
+            try:
+                items = ch.collect()
+            except Exception:
+                items = []
+            out = []
+            for _d, h, p, _t in items:
+                k = (h, int(p))
+                if bad.get(k, 0) > now:
+                    continue
+                if k not in first_seen:
+                    first_seen[k] = now
+                out.append(k)
+            out = freq_filter(out)
+            # 新出现的端口排前面：对端刚重启换的端口才打得通，
+            # 老端口指向已关闭的监听
+            out.sort(key=lambda k: first_seen.get(k, 0), reverse=True)
+            return out
+
+        while True:
+            try:
+                ch.publish(dev)
+            except Exception:
+                pass
+            cands = fresh()
+            if not cands:
+                time.sleep(2)
+                continue
+            # 双方都必须出向，各自在自己 NAT 上开洞——同时打开
+            if not closed[0]:
+                try:
+                    ch.keep.close()
+                except OSError:
+                    pass
+                closed[0] = True
+            try:
+                conn = simultaneous_open(ch.lport, cands, duration=45.0,
+                                         log=self.log.info, span=32, per=1.0)
+            except Exception as e:
+                self.log.debug('TCP 打洞本轮未成: %s', e)
+                time.sleep(0.5)
+                continue
+            peer = conn.getpeername()
+            self.log.info('TCP 打洞接入 %s:%d（设备 bt-peer）', peer[0], peer[1])
+            with self.lock:
+                self.tcp_punch_ok += 1
+            threading.Thread(target=self._handle,
+                             args=(conn, peer), kwargs={'on_fail': on_fail},
+                             daemon=True).start()
 
     def serve_reverse(self, peers, fetch_dev, interval=2.0, count=4):
         """持续从 DHT 取客户端反向地址并拨入，始终维持 count 条在途反向连接。"""
@@ -528,7 +643,7 @@ class Server(object):
         conn.settimeout(None)
         return Link(conn, cipher), hello
 
-    def _handle(self, conn, addr):
+    def _handle(self, conn, addr, on_fail=None):
         self.log.debug('接入 %s:%d', addr[0], addr[1])
         try:
             link, hello = self._do_handshake(conn, addr)
@@ -546,8 +661,12 @@ class Server(object):
         except (ConnectionError, socket.timeout) as e:
             # 端口探测会连上来立刻断开，这类不算错误
             self.log.debug('探测连接 %s:%d: %s', addr[0], addr[1], e)
+            if on_fail:
+                on_fail(addr)
         except Exception as e:
             self.log.warning('连接 %s 出错: %s', addr[0], e)
+            if on_fail:
+                on_fail(addr)
         finally:
             try:
                 conn.close()

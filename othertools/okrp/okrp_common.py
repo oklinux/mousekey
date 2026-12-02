@@ -353,7 +353,7 @@ def now():
     return int(time.time())
 
 
-VERSION = '0.4.13'
+VERSION = '0.6.0'
 
 
 def state_dir():

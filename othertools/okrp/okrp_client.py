@@ -196,6 +196,16 @@ class Tunnel(object):
         self.transport = transport
         self.relay_hint = ''      # 服务端下发的 relay 地址（可以是设备名）
         self.dht_hint = ''        # 服务端下发的 DHT 引导列表
+        # 下发信息落盘：重启后第一条连接就能走打洞，不用先直连一次
+        try:
+            from okrp_common import read_state_file, var_dir
+            saved = read_state_file('client-relay-%s.json' % self.link_name,
+                                    base=var_dir())
+            if saved:
+                self.relay_hint = str(saved.get('relay') or '')
+                self.dht_hint = str(saved.get('dht') or '')
+        except Exception:
+            pass
         self.remote_dev = str(link.get('dev') or '')
         self._puncher = None
         self.link_type = 'tcp'
@@ -231,27 +241,73 @@ class Tunnel(object):
             self._puncher = PunchChannel(self.seed, self.pub, boot,
                                          socket.gethostname(), relay, log=self.log,
                                          relay_pub=self.relay_pub,
-                                         relay_port=int(self.relay_port or 0), retry=4)
+                                         relay_port=int(self.relay_port or 0), retry=4,
+                                         peer_dev=self.remote_dev)
             self.log.info('按服务端下发的 relay 建立打洞通道 本地端口 %d → 公网 %s:%d',
                           self._puncher.lport, self._puncher.mapping[0],
                           self._puncher.mapping[1])
+        if getattr(self, 'udp_mode', True):
+            return self._puncher.attempt_udp(self.remote_dev, duration=90.0)
         return self._puncher.attempt(self.remote_dev)
 
     # ---- 建一条到服务端的隧道连接
+    def warm_loop(self, interval=15.0):
+        """常驻出向：不等本地连接，一直在后台把打洞通道打出来。
+
+        实测这一对 NAT 是地址相关过滤，双方都得出向 SYN 才开洞；只在有本地
+        连接时才打，服务端那侧永远是单方 SYN，必然全丢。
+        """
+        while True:
+            try:
+                if self.relay_hint and self.transport is None:
+                    sock = self._punch_sock()
+                    if self.transport is None:
+                        self.transport = sock
+                        self.log.info('打洞通道已预热，等待本地连接复用')
+            except Exception as e:
+                self.log.debug('预热打洞未成: %s', e)
+            time.sleep(interval)
+
     def connect_backend(self):
         host, port = self.addr
         if self.transport is not None:
             self.link_type = 'dht-small'
             sock = self.transport() if callable(self.transport) else self.transport
+            if not callable(self.transport):
+                self.transport = None
             sock.settimeout(self.timeout)
             return self._handshake(sock)
         self.log.debug('connect_backend p2p_ports=%r transport=%r', self.p2p_ports, self.transport)
         # 没自己配 tcp_relay，但服务端握手时下发过：优先试着打洞直连
         if self.relay_hint:
-            try:
-                return self._handshake(self._punch_sock())
-            except Exception as e:
-                self.log.debug('按服务端下发的 relay 打洞未成: %s', e)
+            for _try in range(6):
+                try:
+                    sock = self._punch_sock()
+                except Exception as e:
+                    self.log.debug('按服务端下发的 relay 打洞未成: %s', e)
+                    break
+                try:
+                    link = self._handshake(sock)
+                    self.link_type = 'punch'
+                    self.log.info('打洞直连建立 link_type=punch')
+                    return link
+                except Exception as e:
+                    # 公共 DHT 混入的投毒/爬取地址过不了验签：拉黑再打，
+                    # 不急着回落直连，把真服务端从候选里筛出来
+                    try:
+                        peer = sock.getpeername()
+                    except OSError:
+                        peer = None
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    if peer and self._puncher is not None:
+                        self._puncher.mark_bad(peer[0], peer[1])
+                        self.log.info('打洞地址 %s:%d 验签失败，拉黑重试', peer[0], peer[1])
+                    else:
+                        self.log.debug('打洞握手失败: %s', e)
+                        break
         if self.p2p_ports:
             from okrp_punch import connect as p2p_connect
             sock, kind = p2p_connect(host, self.p2p_ports, timeout=self.timeout,
@@ -309,6 +365,13 @@ class Tunnel(object):
         if relay and not self.relay_hint:
             self.relay_hint = str(relay)
             self.dht_hint = str(ack.get('dht') or '')
+            try:
+                from okrp_common import write_state_file, var_dir
+                write_state_file('client-relay-%s.json' % self.link_name,
+                                 {'relay': self.relay_hint, 'dht': self.dht_hint},
+                                 base=var_dir())
+            except Exception:
+                pass
             self.log.info('服务端下发 relay=%s dht=%s（下次重连优先打洞）',
                           self.relay_hint, self.dht_hint or '-')
         sock.settimeout(None)
@@ -617,6 +680,7 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
                        transport=transport, reverse=bool(reverse))
             tunnels.append(t)
             threading.Thread(target=t.listen_loop, daemon=True).start()
+            threading.Thread(target=t.warm_loop, daemon=True).start()
             if reverse:
                 # 反向拨号：本地监听照常接用户连接，另起一个反向监听等 srv 拨入
                 threading.Thread(target=t.listen_reverse, args=(reverse,),
