@@ -93,7 +93,7 @@ def resolve_dht_addr(link, key_path, boot):
     seed, pub = load_privkey(key_path)
     node = DHTNode(pub, seed, bind='::')
     threading.Thread(target=node.serve_forever, daemon=True).start()
-    node.bootstrap(boot)
+    node.warm_up(boot)
     dev = link.get('dev') or link.get('name')
     recs = node.lookup(dev)
     if not recs:
@@ -158,7 +158,7 @@ def cmd_cli(args):
         if not boot:
             print('DHT 小流量需要 --bootstrap 或 server.ini 的 dht_bootstrap', file=sys.stderr)
             return 2
-        node.bootstrap(boot)
+        node.warm_up(boot)
         dev = socket.gethostname()
         target = confs[0]['link'][1].get('dev') or 'srv'
         # 每个引导节点看到的源地址可能不同（对称 NAT 按目的地分配映射），
@@ -181,7 +181,7 @@ def cmd_cli(args):
             ext = external
             n2 = _Node(pub, seed, bind='::', log=setup_log('warn'))
             _t.Thread(target=n2.serve_forever, daemon=True).start()
-            n2.bootstrap(boot)
+            n2.warm_up(boot)
             try:
                 ext = n2.observe(boot[0])
             except Exception:
@@ -236,7 +236,7 @@ def cmd_cli(args):
             return 2
         node = DHTNode(pub, seed, bind='::', log=setup_log('warn'))
         _th.Thread(target=node.serve_forever, daemon=True).start()
-        node.bootstrap(boot)
+        node.warm_up(boot)
         dev = socket.gethostname()
         target = confs[0]['link'][1].get('dev') or 'srv'
         cands = []
@@ -429,7 +429,7 @@ def cmd_publish(args):
     if not peers:
         print('缺少 DHT 引导节点，用 --bootstrap host:port 指定', file=sys.stderr)
         return 4
-    ok = node.bootstrap(peers)
+    ok = node.warm_up(peers)
     dev = args.dev or socket.gethostname()
     addrs = args.addr or _auto_addrs()
     port = int(args.port or 0) or load_server_ini(DEFAULT_SRV).get('control_port', 7000)
@@ -457,7 +457,7 @@ def cmd_lookup(args):
     if not peers:
         print('缺少 DHT 引导节点，用 --bootstrap host:port 指定', file=sys.stderr)
         return 4
-    node.bootstrap(peers)
+    node.warm_up(peers)
     recs = node.lookup(args.dev)
     if not recs:
         print('未找到设备 %s（节点数 %d，键 %s）' % (args.dev, len(node.table), record_key_hex(args.dev)))

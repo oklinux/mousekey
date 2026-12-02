@@ -17,7 +17,8 @@ import struct
 import threading
 import time
 
-from okrp_common import ed25519_sign, ed25519_verify, setup_log
+from okrp_common import (ed25519_sign, ed25519_verify, setup_log,
+                          read_state_file, write_state_file)
 
 K = 8                  # 每个桶最多节点
 MAX_STORE_TTL = 3600   # 记录过期（秒）
@@ -138,6 +139,31 @@ def _txid():
     return base64.b16encode(os.urandom(4)).lower()[:6]
 
 
+def _is_ip(host):
+    for fam in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(fam, host)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def resolve_addr(addr):
+    """host 可以是域名：引导点用域名，服务商换 IP 不影响客户端。"""
+    host, port = addr
+    if isinstance(host, bytes):
+        host = host.decode()
+    host = str(host)
+    port = int(port)
+    if _is_ip(host):
+        return (host, port)
+    inf = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
+    if not inf:
+        raise ValueError('无法解析引导节点 %s' % host)
+    return (inf[0][4][0], port)
+
+
 # ------------------------------------------------------------------ 路由表
 class RoutingTable(object):
     def __init__(self, own_id):
@@ -167,6 +193,24 @@ class RoutingTable(object):
     def all(self):
         with self.lock:
             return [n for b in self.buckets for n in b]
+
+    def snapshot(self):
+        with self.lock:
+            return [[n[0].hex(), str(n[1][0]), int(n[1][1])]
+                    for b in self.buckets for n in b]
+
+    def restore(self, items):
+        n = 0
+        for it in items or []:
+            try:
+                nid = bytes.fromhex(it[0])
+                if len(nid) != 20:
+                    continue
+                self.add(nid, (str(it[1]), int(it[2])))
+                n += 1
+            except Exception:
+                continue
+        return n
 
     def __len__(self):
         return len(self.all())
@@ -234,6 +278,7 @@ class DHTNode(object):
         return socks
 
     def close(self):
+        self.save_state()
         self._stop.set()
         for sk in self.socks:
             try:
@@ -302,6 +347,7 @@ class DHTNode(object):
 
     # ---- RPC 客户端
     def _rpc(self, addr, method, args, timeout=RPC_TIMEOUT, sock=None):
+        addr = resolve_addr(addr[:2])
         tx = _txid()
         msg = bencode({'t': tx, 'y': 'q', 'q': method,
                        'v': DHT_VERSION, 'a': args})
@@ -714,12 +760,70 @@ class DHTNode(object):
             host = host.decode()
         return (host, port)
 
+    # ---- 路由表持久化（照 BT 客户端的做法：发现过的节点落盘，下次直接用）
+    def state_name(self):
+        return 'dht-state-%s.json' % self.id[:4].hex()
+
+    def save_state(self, limit=400):
+        try:
+            write_state_file(self.state_name(),
+                             {'v': 1, 'nodes': self.table.snapshot()[:limit]})
+            return True
+        except Exception:
+            return False
+
+    def load_state(self):
+        data = read_state_file(self.state_name())
+        if not data:
+            return 0
+        return self.table.restore(data.get('nodes'))
+
+    def start_state_saver(self, interval=60):
+        if getattr(self, '_saver', None):
+            return
+        ev = threading.Event()
+        self._saver = ev
+
+        def loop():
+            while not ev.wait(interval):
+                self.save_state()
+        t = threading.Thread(target=loop, name='dht-state')
+        t.daemon = True
+        t.start()
+
+    def warm_up(self, peers=None, min_nodes=3, ping_limit=8):
+        """启动路径：读缓存 -> ping 存活 -> 不够再连引导点。返回可用节点数。
+
+        引导点只解决"第一次"和缓存全死的场景，日常启动不依赖它。
+        """
+        self.load_state()
+        alive = 0
+        for nid, addr in self.table.closest(self.id, ping_limit):
+            try:
+                self.ping(addr)
+                alive += 1
+                self.find_node(addr, self.id)
+            except Exception:
+                continue
+        cached = alive
+        if peers:
+            # 引导点始终连一下：缓存可能来自另一个 DHT 子网（比如只有内网节点），
+            # 而按名字查记录必须能问到发布的那个节点。成本只是几个 UDP 包。
+            got = self.bootstrap(peers)
+            alive += got
+            self.log.info('DHT 缓存存活 %d 个，引导点补充 %d 个' % (cached, got))
+        else:
+            self.log.info('DHT 缓存命中 %d 个节点（无引导点）' % cached)
+        self.save_state()
+        self.start_state_saver()
+        return alive
+
     def bootstrap(self, peers):
         """peers: [(host, port), ...]；返回可用节点数。"""
         ok = 0
         for host, port in peers:
             try:
-                self.ping((host, int(port)))
+                self.ping(resolve_addr((host, port)))
                 ok += 1
             except Exception:
                 continue

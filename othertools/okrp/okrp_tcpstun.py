@@ -111,6 +111,7 @@ def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None,
                        log=setup_log('warn'))
         threading.Thread(target=node.serve_forever, daemon=True).start()
         dht_addr = (host, int(dht_port))
+        node.start_state_saver()
         if log:
             log('DHT 引导节点同进程启动 %s:%d' % (host, int(dht_port)))
         if publish_dev:
@@ -319,8 +320,8 @@ class PunchChannel(object):
         self.node = dht_node or DHTNode(pub, seed, bind='::', log=log)
         if dht_node is None:
             threading.Thread(target=self.node.serve_forever, daemon=True).start()
-        if self.boot:
-            self.node.bootstrap(self.boot)
+        # 先读路由缓存、再补引导点；缓存让重启不依赖任何固定地址
+        self.node.warm_up(self.boot)
 
         relay_host, relay_port = self._resolve_relay(relay)
         self.keep, self.mapping, relay_dht = discover(relay_host, int(relay_port))
@@ -332,7 +333,7 @@ class PunchChannel(object):
             self.boot = [relay_dht]
             self._emit('DHT 引导点取自 relay: %s:%d' % relay_dht)
             try:
-                self.node.bootstrap(self.boot)
+                self.node.warm_up(self.boot)
             except Exception:
                 pass
 
