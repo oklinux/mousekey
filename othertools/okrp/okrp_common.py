@@ -259,9 +259,16 @@ def load_okr(path):
     with open(path, 'rb') as f:
         sections = parse_ini_text(f.read().decode('utf-8', 'replace'))
     ports = []
+    proxies = []
     links = {}
     for name, kv in sections:
-        if name == 'port':
+        if name == 'proxy':
+            proxies.append({
+                'name': kv.get('name', 'http'),
+                'lport': int(kv.get('lport', 0) or 0),
+                'bind': kv.get('bind', '127.0.0.1'),
+            })
+        elif name == 'port':
             ports.append({
                 'name': kv.get('name', 'tunnel'),
                 'fport': int(kv.get('fport', 0)),
@@ -284,7 +291,7 @@ def load_okr(path):
             }
     if not links:
         raise ValueError('%s 缺少 [link] 段' % path)
-    return {'ports': ports, 'link': list(links.items())[0]}
+    return {'ports': ports, 'proxy': proxies, 'link': list(links.items())[0]}
 
 
 def load_server_ini(path):
@@ -353,7 +360,7 @@ def now():
     return int(time.time())
 
 
-VERSION = '0.7.1'
+VERSION = '0.7.2'
 
 
 def state_dir():

@@ -265,7 +265,9 @@ def cmd_cli(args):
         node.announce_signal(dev, dev, reverse=reverse, peers=boot, addrs=cands)
         _th.Thread(target=announce, daemon=True).start()
         print('反向拨号已通告：设备 %s 地址 %s:%d（供 %s 拨入）' % (dev, host, reverse, target))
-    run(confs, addr, key, p2p_port=args.p2p or '', transport=transport, reverse=reverse)
+    run(confs, addr, key, p2p_port=args.p2p or '', transport=transport,
+        reverse=reverse, http_proxy=getattr(args, 'http_proxy', 0) or 0,
+        http_bind=getattr(args, 'http_bind', '127.0.0.1') or '127.0.0.1')
     return 0
 
 
@@ -574,6 +576,9 @@ def cmd_make_cli(args):
         'fport': args.fport,
         'lport': args.lport,
     }
+    if getattr(args, 'http_proxy', 0):
+        text += "\n[proxy]\nname = web\nlport = %d\nbind = %s\n" % (
+            args.http_proxy, args.http_bind or '127.0.0.1')
     return _emit(args.out, text, args.force)
 
 
@@ -728,6 +733,10 @@ def main(argv=None):
     c.add_argument('--inst', '--inSt', action='store_true', help='安装为 systemd 服务')
     c.add_argument('--user', default='', help='--inst 运行用户')
     c.add_argument('--dry-run', action='store_true', help='--inst 只打印不执行')
+    c.add_argument('--http-proxy', type=int, default=0, metavar='PORT',
+                   help='本地 HTTP 代理端口，浏览器代理填 127.0.0.1:PORT')
+    c.add_argument('--http-bind', default='127.0.0.1',
+                   help='HTTP 代理绑定地址，默认 127.0.0.1')
     c.add_argument('--reverse', type=int, default=0, metavar='PORT',
                    help='反向拨号：本机监听该端口等 srv 拨入，并把地址通告到 DHT')
     c.set_defaults(func=cmd_cli)

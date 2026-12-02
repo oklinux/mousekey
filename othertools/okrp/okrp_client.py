@@ -93,14 +93,14 @@ class MuxConn(object):
         with self.send_lock:
             self.link.send(T_STREAM, struct.pack('>IB', sid, flags) + body)
 
-    def open(self, lport, timeout=20):
+    def open(self, lport, host='127.0.0.1', timeout=20):
         with self.lock:
             sid = self.next_sid
             self.next_sid += 1
             st = Stream(sid, self)
             self.streams[sid] = st
         try:
-            self.send(sid, F_OPEN, jdump({'lport': lport}))
+            self.send(sid, F_OPEN, jdump({'lport': lport, 'host': host}))
         except Exception:
             with self.lock:
                 self.streams.pop(sid, None)
@@ -588,6 +588,16 @@ class Tunnel(object):
             self.mux_conns = self.mux_conns[-4:]
         return self.mux_conns[0]
 
+    def open_stream_any(self, host, port, timeout=20):
+        """按任意 host:port 开一条流，HTTP 代理用。"""
+        mc = self._mux_conn()
+        self.state = 'connected'
+        return mc.open(int(port), host=host, timeout=timeout)
+
+    def start_http_proxy(self, port, bind='127.0.0.1'):
+        from okrp_httpproxy import HttpProxy
+        return HttpProxy(self, port, self.log, bind).start()
+
     def _run_stream(self, local, st):
         """把一条本地连接接到复用流上，两个方向各一个线程。"""
         def down():
@@ -714,7 +724,8 @@ class Tunnel(object):
                              args=(local, self.conf['lport']), daemon=True).start()
 
 
-def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, reverse=0):
+def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, reverse=0,
+        http_proxy=0, http_bind='127.0.0.1'):
     log = setup_log('info')
     seed, pub = load_privkey(key_path)
     log.info('本机设备 %s 公钥指纹 %s', socket.gethostname(), fingerprint(pub))
@@ -723,6 +734,10 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
         log.info('本机标识 %s', _ident())
     except Exception:
         pass
+    if http_proxy:
+        for conf in confs:
+            conf.setdefault('proxy', []).append(
+                {'name': 'http', 'lport': int(http_proxy), 'bind': http_bind})
     tunnels = []
     for conf in confs:
         link_name, link = conf['link']
@@ -738,7 +753,25 @@ def run(confs, addr, key_path, threads_each=0, p2p_port=0, transport=None, rever
                 # 反向拨号：本地监听照常接用户连接，另起一个反向监听等 srv 拨入
                 threading.Thread(target=t.listen_reverse, args=(reverse,),
                                  daemon=True).start()
-        if not conf['ports']:
+        # HTTP 代理：复用这条 link 的多路流，按请求里的目标地址拨号
+        proxies = conf.get('proxy') or []
+        if proxies:
+            if tunnels:
+                base = tunnels[-1]
+            else:
+                base = Tunnel({'name': 'proxy', 'fport': 0, 'lport': 0},
+                              link_name, link, seed, pub, addr, log,
+                              p2p_port=p2p_port, transport=transport,
+                              reverse=False)
+                threading.Thread(target=base.warm_loop, daemon=True).start()
+            for pr in proxies:
+                if not pr.get('lport'):
+                    continue
+                base.start_http_proxy(pr['lport'], pr.get('bind') or '127.0.0.1')
+                log.info('HTTP 代理 -> %s 的 %d 端口（浏览器代理填 %s:%d）',
+                         link_name, pr['lport'], pr.get('bind') or '127.0.0.1',
+                         pr['lport'])
+        if not conf['ports'] and not proxies:
             log.warning('%s 没有 [port] 段', conf.get('path'))
     write_state(tunnels)
 
