@@ -174,6 +174,8 @@ class Tunnel(object):
             from okrp_common import parse_openssh_pub
             self.expect_fp = fingerprint(parse_openssh_pub(link['sshkey'])[1])
         self.p2p_port = p2p_port
+        self.relay_pub = str(link.get('relay_pub') or '').strip()
+        self.relay_port = str(link.get('relay_port') or '').strip()
         self.gnb_nets = link.get('gnb_nets') or ''
         self.report_mac = str(link.get('mac', '1')).lower() not in ('0', 'false', 'no', 'off')
         self.mac = ''
@@ -227,7 +229,9 @@ class Tunnel(object):
             # relay 写成设备名时，boot 由服务端下发
             relay = (r[0], int(r[1])) if len(r) >= 2 else self.relay_hint
             self._puncher = PunchChannel(self.seed, self.pub, boot,
-                                         socket.gethostname(), relay, log=self.log)
+                                         socket.gethostname(), relay, log=self.log,
+                                         relay_pub=self.relay_pub,
+                                         relay_port=int(self.relay_port or 0), retry=4)
             self.log.info('按服务端下发的 relay 建立打洞通道 本地端口 %d → 公网 %s:%d',
                           self._puncher.lport, self._puncher.mapping[0],
                           self._puncher.mapping[1])

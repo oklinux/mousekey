@@ -350,13 +350,25 @@ def cmd_tcpstun(args):
                 dht_port=getattr(args, 'dht_port', 0),
                 dht_key=getattr(args, 'dht_key', ''),
                 publish_dev=getattr(args, 'publish_dev', ''),
-                publish_addr=getattr(args, 'publish_addr', ''))
+                publish_addr=getattr(args, 'publish_addr', ''),
+                sign_seed=_relay_sign_seed(args),
+                sign_name=getattr(args, 'publish_dev', ''))
     print('TCP relay 已启动，Ctrl-C 退出')
     try:
         while True:
             _t.sleep(5)
     except KeyboardInterrupt:
         return 0
+
+
+def _relay_sign_seed(args):
+    path = getattr(args, 'sign_key', '') or getattr(args, 'dht_key', '')
+    if not path:
+        return None
+    try:
+        return load_privkey(path)[0]
+    except Exception:
+        return None
 
 
 def cmd_keyinfo(args):
@@ -523,6 +535,8 @@ def main(argv=None):
                     help='把自己的地址发布成这个设备名，端点可用设备名代替 IP')
     ts.add_argument('--publish-addr', default='',
                     help='发布用的地址，留空自动取本机出口 IP')
+    ts.add_argument('--sign-key', default='',
+                    help='relay 身份私钥（留空复用 --dht-key）；端点用 relay_pub 验签')
     ts.set_defaults(func=cmd_tcpstun)
 
     st = sub.add_parser('status', help='查看隧道状态')

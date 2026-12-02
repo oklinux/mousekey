@@ -29,3 +29,7 @@ mux: 1
 # 自己的真实 TCP 映射通告出去，与服务端同时打开建立直连，完全不经过任何
 # 转发。需要 [link] 里有 dht（用于交换映射）。
 # tcp_relay: 47.236.139.20:9201
+
+# relay 身份校验（阶段 5.10）：公共 DHT 里的地址不可信，必须验签
+# relay_pub = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... relay
+# relay_port = 9201

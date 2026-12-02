@@ -15,10 +15,13 @@ TCP 和 UDP 是两套独立的映射表，UDP 的公网端口不能拿来当 TCP
 3. punch(...)          同时 listen + connect 对方映射，实现 TCP 同时打开
 """
 
+import base64
 import select
 import socket
 import threading
 import time
+
+from okrp_common import ed25519_sign, ed25519_verify
 
 CONNECT_TIMEOUT = 6.0
 HOLE_TIMEOUT = 8.0
@@ -53,13 +56,62 @@ def sendline(sock, text):
     sock.sendall((text + '\n').encode())
 
 
+# ------------------------------------------------------------------ relay 身份
+RELAY_SIG_WINDOW = 600      # 签名有效窗口（秒）
+
+
+def relay_sign(seed, name, ip, port, ts=None):
+    """relay 用自身私钥签"名字 + 它看到的地址 + 时间戳"。"""
+    ts = int(time.time()) if ts is None else int(ts)
+    msg = ('okrp-relay|%s|%s|%d|%d' % (name, ip, int(port), ts)).encode()
+    sig = ed25519_sign(seed, msg)
+    return ts, base64.b64encode(sig).decode()
+
+
+def relay_verify(pub, name, ip, port, ts, sig_b64, window=RELAY_SIG_WINDOW):
+    """验签名：名字、地址、时间都要对得上，且时间在窗口内。
+
+    公共 DHT 里的 peer 记录没有任何认证，任何人都能往同一个 infohash
+    announce 自己的机器。只有这一步能区分真 relay 和冒名者。
+    """
+    try:
+        ts = int(ts)
+        sig = base64.b64decode(sig_b64)
+    except Exception:
+        return False
+    if abs(time.time() - ts) > window:
+        return False
+    msg = ('okrp-relay|%s|%s|%d|%d' % (name, ip, int(port), ts)).encode()
+    try:
+        return ed25519_verify(pub, msg, sig)
+    except Exception:
+        return False
+
+
+def parse_pub(text):
+    """支持两种写法：openssh 公钥行，或裸 32 字节的 base64。"""
+    text = str(text).strip()
+    if not text:
+        return None
+    if text.startswith('ssh-ed25519'):
+        from okrp_common import parse_openssh_pub
+        return parse_openssh_pub(text)[1]
+    raw = base64.b64decode(text.split()[0])
+    if len(raw) != 32:
+        raise ValueError('relay 公钥长度异常')
+    return raw
+
+
 # ------------------------------------------------------------------ relay
-def _relay_conn(conn, addr, log, dht_addr=None):
+def _relay_conn(conn, addr, log, dht_addr=None, sig=None):
     try:
         conn.settimeout(300.0)
         line = 'MY %s %d' % (addr[0], addr[1])
         if dht_addr:
             line += ' DHT %s %d' % (dht_addr[0], dht_addr[1])
+        if sig:
+            ts, sig_b64 = sig
+            line += ' SIG %d %s' % (ts, sig_b64)
         sendline(conn, line)
         if log:
             log('TCP relay 接入 %s:%d' % (addr[0], addr[1]))
@@ -96,7 +148,7 @@ def _outbound_ip():
 
 
 def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None,
-                publish_dev='', publish_addr=''):
+                publish_dev='', publish_addr='', sign_seed=None, sign_name=''):
     """公网侧：告诉每个接入者它在这里被看到的 TCP 地址，并保持连接。
 
     给了 dht_port 就在同一进程里再起一个 DHT 引导节点，并在应答里带上它的
@@ -153,7 +205,14 @@ def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None,
                 conn, addr = srv.accept()
             except OSError:
                 return
-            threading.Thread(target=_relay_conn, args=(conn, addr, log, dht_addr),
+            sig = None
+            if sign_seed and sign_name:
+                try:
+                    sig = relay_sign(sign_seed, sign_name, addr[0], addr[1])
+                except Exception:
+                    sig = None
+            threading.Thread(target=_relay_conn,
+                             args=(conn, addr, log, dht_addr, sig),
                              daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
@@ -161,7 +220,8 @@ def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None,
 
 
 # ------------------------------------------------------------------ 发现
-def discover(relay_host, relay_port, lport=0, timeout=CONNECT_TIMEOUT):
+def discover(relay_host, relay_port, lport=0, timeout=CONNECT_TIMEOUT,
+             expect_pub=None, expect_name=''):
     """连 relay，返回 (保持连接的 sock, (公网 ip, 公网 port))。
 
     lport 指定时会绑定该本地端口——打洞要求"发现映射的端口"和"发起连接的
@@ -191,6 +251,21 @@ def discover(relay_host, relay_port, lport=0, timeout=CONNECT_TIMEOUT):
         if dh in ('0.0.0.0', '::', ''):
             dh = relay_host
         dht_addr = (dh, int(parts[5]))
+    if expect_pub:
+        # 给了期望公钥就必须验签：没签、签名错、时间过期，一律拒绝
+        ok = False
+        for i in range(len(parts) - 2):
+            if parts[i] == 'SIG':
+                name = expect_name or ''
+                ok = relay_verify(expect_pub, name, mapping[0], mapping[1],
+                                  parts[i + 1], parts[i + 2])
+                break
+        if not ok:
+            try:
+                s.close()
+            except OSError:
+                pass
+            raise ValueError('relay 身份校验失败（名字 %s）' % (expect_name or '(未指定)'))
     return s, mapping, dht_addr
 
 
@@ -314,7 +389,8 @@ class PunchChannel(object):
     """
 
     def __init__(self, seed, pub, boot, my_dev, relay, log=None,
-                 dht_node=None, auto_dht=True):
+                 dht_node=None, auto_dht=True, relay_pub=None,
+                 relay_port=0, retry=1):
         from okrp_dht import DHTNode
         self.my_dev = my_dev
         self.boot = list(boot or [])
@@ -333,8 +409,27 @@ class PunchChannel(object):
         # 先读路由缓存、再补引导点；缓存让重启不依赖任何固定地址
         self.node.warm_up(self.boot)
 
-        relay_host, relay_port = self._resolve_relay(relay)
-        self.keep, self.mapping, relay_dht = discover(relay_host, int(relay_port))
+        self.relay_name = '' if ':' in str(relay) else str(relay).strip()
+        self.expect_pub = parse_pub(relay_pub) if relay_pub else None
+        self.relay_port_hint = int(relay_port or 0)
+        # 按候选顺序试：公共 DHT 里可能混着别人的地址，验不过就换下一个
+        tries = max(1, int(retry))
+        last_err = None
+        for _ in range(tries):
+            try:
+                relay_host, rport = self._resolve_relay(relay)
+                self.keep, self.mapping, relay_dht = discover(
+                    relay_host, int(rport), expect_pub=self.expect_pub,
+                    expect_name=self.relay_name)
+                break
+            except Exception as e:
+                last_err = e
+                self._emit('relay 候选不可用：%s' % e)
+                self._drop_relay_candidate()
+        else:
+            raise ValueError('所有 relay 候选都不可用：%s' % last_err)
+        if self.expect_pub:
+            self._emit('relay 身份校验通过（%s）' % (self.relay_name or '直连地址'))
         self.lport = self.keep.getsockname()[1]
         self._emit('TCP 映射发现 本地端口 %d → 公网 %s:%d'
                    % (self.lport, self.mapping[0], self.mapping[1]))
@@ -354,10 +449,12 @@ class PunchChannel(object):
         下次启动自动跟到新地址。
         """
         if isinstance(relay, (list, tuple)):
+            self._used_cand = None
             return str(relay[0]), int(relay[1])
         text = str(relay).replace(' ', '')
         if ':' in text:
             h, p = text.rsplit(':', 1)
+            self._used_cand = None
             return h, int(p)
         recs = []
         # 有引导点、或本地缓存里已有节点，都可以查自家 DHT
@@ -376,8 +473,20 @@ class PunchChannel(object):
                 found = []
                 self._emit('公共 DHT 解析 %s 出错: %s' % (text, e))
             if found:
-                addr = found[0]
-                self._emit('relay 设备 %s 经公共 DHT 解析到 %s:%d' % (text, addr[0], addr[1]))
+                # 公共 DHT 里同一个 infohash 会被别人塞无关地址，
+                # 先按 relay 自己的端口过滤，再按候选顺序试，
+                # 真正的身份判定在 discover() 的验签里做
+                if self.relay_port_hint:
+                    same = [a for a in found if a[1] == self.relay_port_hint]
+                    if same:
+                        found = same
+                self._pub_found = [a for a in found if a not in getattr(self, '_pub_bad', [])]
+                if not self._pub_found:
+                    raise ValueError('公共 DHT 候选已全部失败')
+                addr = self._pub_found[0]
+                self._used_cand = addr
+                self._emit('relay 设备 %s 经公共 DHT 解析到 %s:%d（候选 %d 个）'
+                           % (text, addr[0], addr[1], len(self._pub_found)))
                 return str(addr[0]), int(addr[1])
             raise ValueError('DHT 里没有 relay 设备 %r（自家与公共 DHT 均未查到）' % text)
         rec = recs[0]
@@ -386,6 +495,15 @@ class PunchChannel(object):
             raise ValueError('relay 设备 %r 的记录里没有地址' % text)
         self._emit('relay 设备 %s 解析到 %s:%s' % (text, addrs[0], rec.get('port')))
         return str(addrs[0]), int(rec.get('port') or 0)
+
+    def _drop_relay_candidate(self):
+        """把刚试过且失败的候选拉黑，下一轮换下一个。"""
+        cand = getattr(self, '_used_cand', None)
+        if cand:
+            bad = getattr(self, '_pub_bad', [])
+            bad.append(cand)
+            self._pub_bad = bad
+            self._used_cand = None
 
     def key_for(self, dev):
         return str(dev) + ':tcp'

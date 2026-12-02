@@ -48,6 +48,8 @@ class Server(object):
         self.rejected = 0
         self.crypto_conns = 0
         self.tcp_relay = str(cfg.get('tcp_relay') or '').strip()
+        self.relay_pub = str(cfg.get('relay_pub') or '').strip()
+        self.relay_port = str(cfg.get('relay_port') or '').strip()
         self.tcp_punch_ok = 0
 
     def listen(self):
@@ -203,7 +205,8 @@ class Server(object):
             except Exception:
                 pass
 
-    def serve_tcp_punch(self, peers, dev, relay, interval=3.0):
+    def serve_tcp_punch(self, peers, dev, relay, interval=3.0,
+                        relay_pub=None, relay_port=0):
         """TCP 打洞：连 relay 拿到自己的 TCP 映射，通告出去，同时与对端
         发起同时打开，接住的连接交给正常握手流程。
 
@@ -212,7 +215,8 @@ class Server(object):
         为一条无人发起的新四元组开口子。
         """
         from okrp_tcpstun import PunchChannel, punch
-        ch = PunchChannel(self.seed, self.pub, peers, dev, relay, log=self.log)
+        ch = PunchChannel(self.seed, self.pub, peers, dev, relay, log=self.log,
+                          relay_pub=relay_pub, relay_port=relay_port, retry=4)
         self.log.info('TCP 打洞就绪 本地端口 %d 公网映射 %s:%d（设备 %s）',
                       ch.lport, ch.mapping[0], ch.mapping[1], dev)
         recent = {}
@@ -411,7 +415,10 @@ class Server(object):
                     _powers.append((h, int(p)))
             threading.Thread(target=self.serve_tcp_punch,
                              args=(_powers, self.cfg.get('dev') or socket.gethostname(),
-                                   self.tcp_relay), daemon=True).start()
+                                   self.tcp_relay),
+                             kwargs={'relay_pub': self.relay_pub,
+                                     'relay_port': int(self.relay_port or 0)},
+                             daemon=True).start()
         # 每 5 秒回收一次空闲状态
         for s in socks:
             t = threading.Thread(target=self._accept_loop, args=(s,), daemon=True)

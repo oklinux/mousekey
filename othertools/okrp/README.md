@@ -22,9 +22,10 @@
 | 5.7 | 部署布局固化为三机 systemd 服务，新增 `okrp dhtd` 常驻引导节点 | 完成 |
 | 5.8 | relay 兼做 DHT 引导，两端配置压到单个 `tcp_relay` 字段 | 完成 |
 | 5.9 | DHT 引导去单点化：引导点支持域名与多候选、路由表落盘、启动先读缓存 | 完成 |
-| 5.10 | 公共 DHT 名字解析：relay 地址存进 BitTorrent DHT，端点按名字取回 | 完成（待加身份校验） |
+| 5.10 | 公共 DHT 名字解析：relay 地址存进 BitTorrent DHT，端点按名字取回 | 完成 |
+| 5.11 | relay 身份验签：签名覆盖名字+地址+时间戳，候选失败自动换下一个 | 完成 |
 
-当前版本 **0.4.12**。
+当前版本 **0.4.13**。
 
 ## 用法
 
@@ -443,7 +444,32 @@ sshkey: ssh-ed25519 AAAA... oklinux@g9
 - 实现移植自 okwebview 的 BEP5 客户端（`okrp_btdht.py`），纯标准库，20 字节 node id，路由表上限 600 节点；
 - 解析顺序：自家 DHT 查到就用自家的，查不到才走公共 DHT，避免每次启动都等几十秒。
 
-**必须先修的问题**：BitTorrent 的 peer 记录不做任何认证，实测同一个 infohash 下已经出现无关地址（`31.200.249.237:31904`），任何人都能往里塞自己的机器。relay 连接建立后需要用自身 Ed25519 私钥对 `名字 + 观察到的地址 + 时间戳` 签名，端点用预先知道的 relay 公钥验证，验不过就拒绝。这一步没做之前，公共 DHT 只能当"地址线索"，不能当可信来源。
+**投毒问题与解法（阶段 5.11）**：BitTorrent 的 peer 记录不做任何认证，实测同一个 infohash 下已经出现无关地址（`31.200.249.237:31904`），任何人都能往里塞自己的机器。所以公共 DHT 只当"地址线索"，身份判定在连接建立后做：
+
+- relay 用自身 Ed25519 私钥签 `okrp-relay|<名字>|<它看到的IP>|<端口>|<时间戳>`，随 `MY` 行一起下发：`MY <ip> <port> DHT <ip> <port> SIG <ts> <base64>`；
+- 端点配置 `relay_pub`（openssh 公钥行或裸 32 字节 base64）和 `relay_port`，`discover()` 收到后逐项核对名字、地址、时间戳，时间窗口 600 秒；
+- 验不过就关闭连接、把该候选拉黑，自动换下一个候选重试（最多 4 个）；
+- `relay_port` 还用于先过滤候选：公共 DHT 里端口不符的地址优先排后。
+
+实测（JK，2026-12-02）：
+
+```
+验签(正确): True   验签(改IP): False   验签(改名): False
+验签(过期): False  验签(错钥): False
+真 relay + 期望公钥   : OK 映射 ('47.236.139.20', 46120)
+真 relay + 别人的公钥 : 正确拒绝 relay 身份校验失败（名字 okrp-relay）
+```
+
+配置示例：
+
+```ini
+# server.ini / .okr [link]
+tcp_relay  = okrp-relay
+relay_pub  = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... relay
+relay_port = 9201
+```
+
+relay 侧 `okrp tcpstun --sign-key /etc/okrp/relay.key --publish-dev okrp-relay`（`--sign-key` 留空时复用 `--dht-key`）。
 
 ## DHT 引导与路由缓存（阶段 5.9）
 
