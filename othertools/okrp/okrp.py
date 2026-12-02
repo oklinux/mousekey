@@ -692,7 +692,7 @@ def main(argv=None):
     s.add_argument('--p2p-port', default='',
                    help='IPv4 打洞监听端口，支持 "7710" 或区间 "7710-7725"')
     s.add_argument('--dht-small', action='store_true', help='启用 DHT 小流量接收通道')
-    s.add_argument('--make', action='store_true', help='生成服务端配置模板')
+    s.add_argument('--make', '--maKe', action='store_true', help='生成服务端配置模板')
     s.add_argument('-o', '--out', help='--make 输出路径，缺省打印到 stdout')
     s.add_argument('--force', action='store_true', help='--make 覆盖已存在文件')
     s.add_argument('--dev', default='', metavar='DEV', help='--make 设备名')
@@ -700,7 +700,7 @@ def main(argv=None):
     s.add_argument('--log-level', default='info', help='--make 日志级别')
     s.add_argument('--dht-bootstrap', default='', help='--make DHT 引导节点')
     s.add_argument('--tcp-relay', default='', help='--make relay 地址')
-    s.add_argument('--inst', action='store_true', help='安装为 systemd 服务')
+    s.add_argument('--inst', '--inSt', action='store_true', help='安装为 systemd 服务')
     s.add_argument('--user', default='okrp', help='--inst 运行用户')
     s.add_argument('--dry-run', action='store_true', help='--inst 只打印不执行')
     s.add_argument('--reverse-dev', default='', metavar='DEV',
@@ -718,14 +718,14 @@ def main(argv=None):
     c.add_argument('--dht-small', action='store_true', help='用 DHT 小流量通道承载控制帧')
     c.add_argument('--tcp-relay', default='', metavar='HOST:PORT',
                    help='TCP 映射发现与同时打开的 relay 地址，启用后优先用 TCP 打洞直连')
-    c.add_argument('--make', action='store_true', help='生成客户端配置模板')
+    c.add_argument('--make', '--maKe', action='store_true', help='生成客户端配置模板')
     c.add_argument('-o', '--out', help='--make 输出路径，缺省打印到 stdout')
     c.add_argument('--force', action='store_true', help='--make 覆盖已存在文件')
     c.add_argument('--srv-dev', default='', metavar='DEV', help='--make 服务端设备名')
     c.add_argument('--dev', default='', metavar='DEV', help='--make 本机设备名')
     c.add_argument('--fport', type=int, default=10022, help='--make 本地监听端口')
     c.add_argument('--lport', type=int, default=22, help='--make 远端端口')
-    c.add_argument('--inst', action='store_true', help='安装为 systemd 服务')
+    c.add_argument('--inst', '--inSt', action='store_true', help='安装为 systemd 服务')
     c.add_argument('--user', default='', help='--inst 运行用户')
     c.add_argument('--dry-run', action='store_true', help='--inst 只打印不执行')
     c.add_argument('--reverse', type=int, default=0, metavar='PORT',
