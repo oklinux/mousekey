@@ -128,6 +128,16 @@ def serve_relay(port, log=None, host='0.0.0.0', dht_port=0, dht_key=None,
                         except Exception as e:
                             if log:
                                 log('发布 relay 记录失败: %s' % e)
+                        # 公共 DHT（BEP5）：不依赖我们的引导节点也能被查到，
+                        # 名字→地址的解析在任何有外网 UDP 的机器上都成立
+                        try:
+                            from okrp_btdht import publish_name
+                            ok, tok = publish_name(publish_dev, int(port), timeout=20)
+                            if log:
+                                log('公共 DHT 发布 %s：%d/%d 条' % (publish_dev, ok, tok))
+                        except Exception as e:
+                            if log:
+                                log('公共 DHT 发布失败: %s' % e)
                     time.sleep(600)
             threading.Thread(target=pub_loop, daemon=True).start()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -349,11 +359,27 @@ class PunchChannel(object):
         if ':' in text:
             h, p = text.rsplit(':', 1)
             return h, int(p)
-        if not self.boot:
-            raise ValueError('relay 写成设备名 %r 时必须有 DHT 引导节点' % text)
-        recs = self.node.lookup(text)
+        recs = []
+        # 有引导点、或本地缓存里已有节点，都可以查自家 DHT
+        if self.boot or len(self.node.table):
+            try:
+                recs = self.node.lookup(text)
+            except Exception:
+                recs = []
         if not recs:
-            raise ValueError('DHT 里没有 relay 设备 %r' % text)
+            # 自家 DHT 里没有（引导点没起来 / 不在同一个子网）时，
+            # 退回公共 BitTorrent DHT 按名字取地址
+            try:
+                from okrp_btdht import resolve_name
+                found = resolve_name(text, timeout=25)
+            except Exception as e:
+                found = []
+                self._emit('公共 DHT 解析 %s 出错: %s' % (text, e))
+            if found:
+                addr = found[0]
+                self._emit('relay 设备 %s 经公共 DHT 解析到 %s:%d' % (text, addr[0], addr[1]))
+                return str(addr[0]), int(addr[1])
+            raise ValueError('DHT 里没有 relay 设备 %r（自家与公共 DHT 均未查到）' % text)
         rec = recs[0]
         addrs = rec.get('addrs') or []
         if not addrs:
