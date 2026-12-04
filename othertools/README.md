@@ -27,7 +27,7 @@
 
 ### okgnb
 
-GNB 1.5.0.c 组网工具，源码内嵌在脚本里，不需要联网 clone。一次配置生成 `/etc/okgnb-id.conf`，之后由 `okgnb-attend` / `okgnb-keeper` 双守护互相看护：按 tun 逐个检查、逐个拉起，启动前先清同名残留接口，索引服务 `index-gnb` 也归守护管。
+GNB 1.5.0.c 组网工具，源码内嵌在脚本里，不需要联网 clone。一次配置生成 `/etc/okgnb-id.conf`，之后由 `okgnb-attend` / `okgnb-keeper` 双守护互相看护：按 tun 逐个检查、逐个拉起，启动前先清同名残留接口，索引服务 `index-gnb` 也归守护管。二进制另存一份到 `/usr/local/lib/okgnb/lite-gnb`，`/tmp` 重启被清空后守护会自己补回。
 
 ```bash
 sudo ./okgnb                          # 无参数：装自启并打印用法

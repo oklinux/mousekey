@@ -7772,7 +7772,8 @@ def gnbrun():
     if os.path.exists(INDEX_FLAG) and os.path.exists("/tmp/index-gnb"):
         subprocess.Popen(["/tmp/index-gnb", "-P", "-l", "9188", "--set-tun=off",
                           "--pid-file", "/var/run/index-gnb.pid"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
     time.sleep(2)
     if os.path.exists(CONF):
         for row in open(CONF).read().splitlines():
@@ -7815,6 +7816,30 @@ def _alive(pidfile, role):
         return pid if ("okgnb-" + role) in _cmdline(pid) else 0
     except Exception:
         return 0
+
+
+def _role_locked(role):
+    """用锁文件判断角色是否真活着：pidfile 可能指向已死的进程，
+    此时会误判"不在"而反复 fork，每次都被锁挡回，形成重启抖动"""
+    p = "%s/%s.lock" % (RUNDIR, role)
+    try:
+        fd = os.open(p, os.O_CREAT | os.O_RDWR, 0o644)
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _peer_alive(pidfile, role):
+    if _role_locked(role):
+        return 1
+    return _alive(pidfile, role)
 
 
 SPAWN_STAMP = RUNDIR + "/spawn.stamp"
@@ -7885,7 +7910,8 @@ def _role_loop(role):
     print("[%s] 守护启动 pid=%d" % (role, os.getpid()), flush=True)
     while True:
         try:
-            if _alive(otherpid, other):
+            _ensure_bins()
+            if _peer_alive(otherpid, other):
                 _retry_reset("peer")
             elif _retry_ok("peer"):
                 print("[%s] %s 不在，拉起" % (role, other), flush=True)
@@ -7907,6 +7933,22 @@ def _role_loop(role):
                     _retry_fail(k)
                 else:
                     _retry_reset(k)
+            # 索引服务也要人看：systemd 重启时若把它一起收走，全网会失联
+            if os.path.exists(INDEX_FLAG) and not owned("index-gnb", "-P -l 9188"):
+                if _retry_ok("index"):
+                    print("[%s] index-gnb 不在，拉起" % role, flush=True)
+                    if not os.path.exists("/tmp/index-gnb") and os.path.exists("/tmp/lite-gnb"):
+                        safe_copy("/tmp/lite-gnb", "/tmp/index-gnb")
+                    if os.path.exists("/tmp/index-gnb"):
+                        subprocess.Popen(["/tmp/index-gnb", "-P", "-l", "9188", "--set-tun=off",
+                                          "--pid-file", "/var/run/index-gnb.pid"],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         start_new_session=True)
+                        time.sleep(1)
+                    if owned("index-gnb", "-P -l 9188"):
+                        _retry_reset("index")
+                    else:
+                        _retry_fail("index")
             socks, rows, ports = count_conn()
             if rows > MAX_CONN:
                 print("[%s] 连接数 %d 超限" % (role, rows), flush=True)
@@ -7925,6 +7967,9 @@ def _role_loop(role):
 
 def daemon():
     """startsys：先把自己换成 attend 身份，再拉起 keeper"""
+    _ensure_stable()
+    _persist_bins()
+    _ensure_bins()
     if not os.environ.get("OKGNB_ROLE"):
         if not PYBIN:
             err("找不到 python3 绝对路径，无法以守护身份启动", 78)
@@ -8038,6 +8083,49 @@ def rmlite():
 
 SYSV = "/etc/init.d/okgnb-lite"
 STABLE = "/usr/local/lib/okgnb/engine"
+BIN_PERSIST = "/usr/local/lib/okgnb/lite-gnb"
+
+
+def _persist_bins():
+    """把可执行文件从 /tmp 挪一份到持久目录，重启后 /tmp 清空还能活"""
+    try:
+        os.makedirs(os.path.dirname(BIN_PERSIST), exist_ok=True)
+    except OSError as e:
+        print("[!] %s 建目录失败: %s" % (BIN_PERSIST, e), flush=True)
+        return
+    if os.path.exists(BIN_PERSIST):
+        return
+    for src in ("/tmp/lite-gnb", "/usr/bin/gnb", "/bin/gnb", "/usr/local/bin/gnb"):
+        if os.path.exists(src):
+            try:
+                safe_copy(src, BIN_PERSIST)
+            except Exception as e:
+                print("[!] 持久化 %s 失败: %s" % (src, e), flush=True)
+            return
+
+
+def _ensure_bins():
+    """/tmp 是 tmpfs，重启必清空；守护每轮先把二进制补回 /tmp，否则永远是
+    /bin/sh: /tmp/lite-gnb: not found，进程看着在、网全断。"""
+    if not os.path.exists("/tmp/lite-gnb"):
+        for src in (BIN_PERSIST, "/usr/bin/gnb", "/bin/gnb", "/usr/local/bin/gnb"):
+            if os.path.exists(src):
+                try:
+                    safe_copy(src, "/tmp/lite-gnb")
+                    print("[+] 已从 %s 恢复 /tmp/lite-gnb" % src, flush=True)
+                except Exception as e:
+                    print("[!] 恢复 /tmp/lite-gnb 失败: %s" % e, flush=True)
+                break
+        else:
+            print("[!] 找不到 gnb 二进制，无法恢复", flush=True)
+            return False
+    if os.path.exists(INDEX_FLAG) and not os.path.exists("/tmp/index-gnb"):
+        try:
+            safe_copy("/tmp/lite-gnb", "/tmp/index-gnb")
+            print("[+] 已重建 /tmp/index-gnb", flush=True)
+        except Exception as e:
+            print("[!] 重建 index-gnb 失败: %s" % e, flush=True)
+    return os.path.exists("/tmp/lite-gnb")
 
 SYSV_TPL = r"""#!/bin/sh
 ### BEGIN INIT INFO
@@ -8106,6 +8194,7 @@ def mksysv():
     else:
         print("[!] 没找到 update-rc.d / chkconfig，需手动加 rc 链接")
     print("[+] SysV 已装：%s（稳定副本 %s）" % (SYSV, STABLE))
+    _persist_bins()
 
 
 def tune(restart=True):
@@ -8165,6 +8254,12 @@ def mksysd():
     dst = "/etc/init.d/okgnb-lite"
     shutil.copy(me, dst)
     os.chmod(dst, 0o777)
+    # 稳定副本必须自己建：守护 spawn 兄弟角色时用它当入口，
+    # 目录不存在的话每次重启 keeper 都找不到本体
+    os.makedirs(os.path.dirname(STABLE), exist_ok=True)
+    if me != STABLE:
+        safe_copy(me, STABLE)
+    _persist_bins()
     unit = """[Unit]
 Description=OKGNB Service
 After=network.target
