@@ -6,7 +6,7 @@
 
 | 工具 | 语言 | 用途 |
 | --- | --- | --- |
-| okgnb | sh | GNB 组网：编译安装 opengnb，部署指引/节点并守护 |
+| okgnb | sh+python3 | GNB 1.5.0.c 组网：源码内嵌、双守护、密钥打包 |
 | okvpn | bash | PPTP VPN 客户端拨号与服务器配置 |
 | okddns-noip6 | bash | 每步（meibu）IPv6 DDNS，附带 IPv6 默认路由维护 |
 | okddns-oray | bash | 贝锐（花生壳）DDNS 更新 |
@@ -27,27 +27,44 @@
 
 ### okgnb
 
-自动 clone `gnbdev/opengnb` 并编译安装，随后根据本机编号生成配置并以后台进程方式运行 GNB。
+GNB 1.5.0.c 组网工具，源码内嵌在脚本里，不需要联网 clone。一次配置生成 `/etc/okgnb-id.conf`，之后由 `okgnb-attend` / `okgnb-keeper` 双守护互相看护：按 tun 逐个检查、逐个拉起，启动前先清同名残留接口，索引服务 `index-gnb` 也归守护管。
 
 ```bash
-sudo ./okgnb                      # 安装并进入交互配置
-sudo ./okgnb 2 11111111 2000      # 本机号 2、密码、起始 ID 2000，快速组网
+sudo ./okgnb                          # 无参数：装自启并打印用法
+sudo ./okgnb 2 33366680 80            # 本机号 2、密码、网段 80 → 1082 / gnb80 / 10.80.0.2
+sudo ./okgnb 2 33366680 80 47.236.139.20   # 指定索引服务器
+sudo ./okgnb build                    # 只编译（源码在脚本 SRC 段）
 ```
 
-其它命令：
+日常维护：
 
 ```bash
-okgnb start          # 启动
-okgnb stop           # 停止（pkill index-gnb / lite-gnb）
+okgnb status         # 节点、接口、守护状态
+okgnb start          # 起双守护
+okgnb stop           # 停全部（lite-gnb + index-gnb + 双守护）
 okgnb restart        # 重启
-okgnb index          # 重建节点索引文件 /etc/okgnb.index
-okgnb rmindex        # 删除索引
-okgnb upnp           # 配置 UPnP 映射
-okgnb rmlite         # 清除本机 ID 配置
-okgnb remove         # 停止并卸载服务
+okgnb conn           # socket / udp / 端口 / 连接数上限
+okgnb mksysd         # systemd 自启（Debian/Ubuntu/Loongnix）
+okgnb mksysv         # SysV + rc.local 自启（Slackware，只装不启动）
+okgnb index          # 开索引服务：写 /etc/okgnb.index，起 index-gnb -P -l 9188
+okgnb rmindex        # 关索引服务
+okgnb del <tun>      # 删单个 tun 的进程和配置行
+okgnb rmlite         # 清掉本机节点配置
+okgnb remove         # 完全卸载（含自启）
 ```
 
-内置服务器地址 `srvip=47.236.139.20`，默认二进制选择 `Linux_x86_64`，脚本内留有 FreeBSD、macOS、OpenBSD 等选项可改。
+密钥打包（ed25519 互信，从老版 okgnb 拆出并整合）：
+
+```bash
+okgnb keygen 9 90                 # 生成 1099 密钥 + node/route/address 配置，并向已有机节点互铺公钥
+okgnb pack 9 90 okgnb-1099.run    # 打成自解压安装包（头部 bash 安装器 + tar.gz）
+okgnb usekey 1099                 # 用包里带来的密钥起节点（只加一行，不动别的 tun）
+okgnb delkey 1099                 # 只删这个节点：停它的进程、摘配置行、删目录
+```
+
+密钥仓库 `/var/okgnb/keys/<nodeid>/`，安装后 `/usr/share/okgnb/<nodeid>/`；每套含 `node.conf`（nodeid/端口）、`route.conf`（0-199 正序）、`address.conf`（索引地址）、`security/`（私钥）、`ed25519/`（全部节点公钥）。互信靠 `_trust_sync()` 把每台公钥铺进所有节点目录。
+
+内置服务器 `47.236.139.20`，接口名 `gnb<网段>`，节点号 `1000+末位`。
 
 ### okvpn
 
