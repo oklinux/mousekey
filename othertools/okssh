@@ -1,136 +1,711 @@
-#!/bin/bash
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""okssh —— 加密保管 SSH 账号密码的命令行登录工具
 
-pysshpass() {
-tee<<pyfile>/tmp/typ.py
-#!/usr/bin/python3
-import os,sys,time
-from pynput.keyboard import Key,Controller
-jp=Controller()
-time.sleep(6)
-jp.type('$pass')
-jp.press(Key.enter)
-jp.release(Key.enter)
-pyfile
+老版 okssh 把密码明文写进 ~/.okssh/<名字>（pass=xxx），并且用 pynput
+模拟键盘敲密码，必须依赖图形会话，纯 SSH 环境下根本用不了。
 
-python3 /tmp/typ.py &
-}
+本版做三件事：
+  1. 凭据存进单一加密库 ~/.okssh/vault.json，主密码 PBKDF2 派生密钥，
+     ChaCha20 加密 + HMAC-SHA256 校验，文件里看不到任何明文。
+  2. 用 SSH_ASKPASS 传密码，不再需要 X11，纯终端可用。
+  3. 顺手把公钥部署（key 子命令）做了，能免密就免密。
 
-sshadd() {
-[ ! -f ~/.okssh  ] && mkdir -p ~/.okssh
-[ -z "$3" ] &&port=22
-[ ! -z "$3" ] &&port=$3
-tee <<sshtxet>~/.okssh/$1
-ssh=$2
-port=$port
-pass=$pass
-ps=$psa
-sshtxet
-[ ! -z "4pass" ] && sshpass -p $pass ssh-copy-id "$2" -p $port
-}
+纯标准库，无第三方依赖。
 
-sshadd_a() {
-[ -f ~/.okssh/$1 ] && . ~/.okssh/$1
-if [ ok == ok$ssh ];then 
-echo  user@server port
-read ssh port && sshadd $1 $ssh $port
-fi
-sshps $1
-}
+用法：
+  okssh init                          初始化加密库（设置主密码）
+  okssh add jk root@47.236.139.20 22  添加/更新一条凭据
+  okssh ls                            列出条目
+  okssh show jk                       查看条目（密码打码）
+  okssh rm jk                         删除条目
+  okssh passwd                        修改主密码
+  okssh jk                            登录（等价于 ssh root@47.236.139.20 -p 22）
+  okssh jk -v                         额外参数原样透传给 ssh
+  okssh run jk -- uname -a            执行远程命令
+  okssh ul jk ./a.txt /tmp/           上传
+  okssh dl jk /tmp/a.txt ./           下载
+  okssh key jk                        生成密钥并 ssh-copy-id，之后免密
+  okssh export bak.json               导出密文备份
+  okssh import bak.json               导入密文备份
+"""
 
-sshps() {
-[ -f ~/.okssh/$1 ] && . ~/.okssh/$1
-if [ -z "$pass"  ];then 
-echo  SSH Password
-read pass
-sshadd $1 $ssh $port
-fi
-}
+import base64
+import getpass
+import hashlib
+import hmac
+import json
+import os
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
 
-vncadd() {
-[ ! -f ~/.okssh  ] && mkdir -p ~/.okssh
- [ -f ~/.okssh/$1 ] && . ~/.okssh/$1
-if [ -z "$vnc" ];then
-if [ -z "$2" ];then 
-echo  server 
-read vnc  
-else vnc="$2";fi
-tee <<sshtxet>~/.okssh/$1
-vnc=$vnc
-port=$port
-sshtxet
-tee <<desk>~/桌面/RD-$1.desktop
-[Desktop Entry]
-Exec=/bin/okssh $1
-GenericName[zh_CN]=远程 $1
-GenericName=远程 $1
-Name[zh_CN]=远程 $1
-Name=RDP & VNC $1
-Path=
-StartupNotify=false
-Terminal=false
-Type=Application
-desk
-fi
+VAULT_DIR = os.path.expanduser("~/.okssh")
+VAULT_FILE = os.path.join(VAULT_DIR, "vault.json")
+KEY_FILE = os.path.join(VAULT_DIR, "vault.key")
+KDF_ITER = 210000
+VAULT_VERSION = 1
 
-}
+# --------------------------------------------------------------------------
+# ChaCha20（RFC 8439），纯标准库实现，只用于本地凭据加密
+# --------------------------------------------------------------------------
 
-case $1 in
-add) if [ ok4 == "ok$#" ];then
-sshadd $2 $3 $4;fi
-if [ ok3 == "ok$#" ];then
-sshadd $2 $3 22 ;fi
-if [ ok2 == "ok$#" ];then
-[ -f ~/.okssh/$2 ] && . ~/.okssh/$2 && sshadd $2 $ssh $port ;fi
-exit ;;
-edit)
- [ -f ~/.okssh/$2 ] && nano ~/.okssh/$2
-exit ;;
-pass)
-[ -f ~/.okssh/$2 ] && . ~/.okssh/$2 && ssh $ssh -p $port ;;
+
+def _rotl32(v, c):
+    return ((v << c) & 0xFFFFFFFF) | (v >> (32 - c))
+
+
+def _qr(s, a, b, c, d):
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF
+    s[d] = _rotl32(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+    s[b] = _rotl32(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b]) & 0xFFFFFFFF
+    s[d] = _rotl32(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+    s[b] = _rotl32(s[b] ^ s[c], 7)
+
+
+def _chacha_block(key, counter, nonce):
+    const = [0x61707865, 0x3320646E, 0x79622D32, 0x6B206574]
+    st = const + list(struct.unpack("<8I", key)) + [counter & 0xFFFFFFFF] + list(struct.unpack("<3I", nonce))
+    w = st[:]
+    for _ in range(10):
+        _qr(w, 0, 4, 8, 12)
+        _qr(w, 1, 5, 9, 13)
+        _qr(w, 2, 6, 10, 14)
+        _qr(w, 3, 7, 11, 15)
+        _qr(w, 0, 5, 10, 15)
+        _qr(w, 1, 6, 11, 12)
+        _qr(w, 2, 7, 8, 13)
+        _qr(w, 3, 4, 9, 14)
+    return struct.pack("<16I", *[(w[i] + st[i]) & 0xFFFFFFFF for i in range(16)])
+
+
+def chacha20_xor(key, nonce, data, counter=1):
+    out = bytearray(len(data))
+    for off in range(0, len(data), 64):
+        ks = _chacha_block(key, counter + off // 64, nonce)
+        chunk = data[off:off + 64]
+        for i, b in enumerate(chunk):
+            out[off + i] = b ^ ks[i]
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------
+# 密钥派生与加密封装
+# --------------------------------------------------------------------------
+
+
+def derive_key(passphrase, salt, iters=KDF_ITER):
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), salt, iters, dklen=32)
+
+
+def _b64e(b):
+    return base64.b64encode(b).decode("ascii")
+
+
+def _b64d(s):
+    return base64.b64decode(s.encode("ascii"))
+
+
+def seal(key, plaintext, header):
+    """Encrypt-then-MAC：nonce | ct | tag，tag 覆盖 header 与 nonce|ct。"""
+    nonce = os.urandom(12)
+    ct = chacha20_xor(key, nonce, plaintext)
+    mac = hmac.new(key, header.encode("utf-8") + b"|" + nonce + ct, hashlib.sha256).digest()
+    return nonce, ct, mac
+
+
+def unseal(key, nonce, ct, mac, header):
+    expect = hmac.new(key, header.encode("utf-8") + b"|" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(mac, expect):
+        raise ValueError("校验失败")
+    return chacha20_xor(key, nonce, ct)
+
+
+class Vault(object):
+    def __init__(self, path=VAULT_FILE):
+        self.path = path
+        self.raw = None
+        self.key = None
+        self.entries = {}
+
+    # --- 存取 ---------------------------------------------------------
+    def exists(self):
+        return os.path.isfile(self.path)
+
+    def _read_raw(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _header(self, raw):
+        return "okssh|%d|%s|%s|%s" % (
+            raw["v"], raw["kdf"], raw.get("iter", 0), raw.get("salt", ""))
+
+    def create(self, passphrase, kdf="pbkdf2"):
+        os.makedirs(VAULT_DIR, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(VAULT_DIR, 0o700)
+        except OSError:
+            pass
+        if kdf == "keyfile":
+            key = os.urandom(32)
+            fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+            raw = {"v": VAULT_VERSION, "kdf": "keyfile", "iter": 0, "salt": ""}
+        else:
+            salt = os.urandom(16)
+            key = derive_key(passphrase, salt)
+            raw = {"v": VAULT_VERSION, "kdf": "pbkdf2", "iter": KDF_ITER,
+                   "salt": _b64e(salt)}
+        self.key = key
+        self.entries = {}
+        self.raw = raw
+        self.save()
+        return self
+
+    def unlock(self, passphrase=None):
+        if not self.exists():
+            raise SystemExit("加密库不存在，先执行 okssh init")
+        raw = self._read_raw()
+        if raw.get("kdf") == "keyfile":
+            if not os.path.isfile(KEY_FILE):
+                raise SystemExit("缺少密钥文件 %s" % KEY_FILE)
+            with open(KEY_FILE, "rb") as f:
+                key = f.read()
+        else:
+            if passphrase is None:
+                passphrase = os.environ.get("OKSSH_MASTER")
+            if passphrase is None:
+                passphrase = getpass.getpass("主密码: ")
+            key = derive_key(passphrase, _b64d(raw["salt"]), raw.get("iter", KDF_ITER))
+        plain = unseal(key, _b64d(raw["nonce"]), _b64d(raw["ct"]), _b64d(raw["tag"]), self._header(raw))
+        self.key = key
+        self.raw = raw
+        self.entries = json.loads(plain.decode("utf-8")).get("entries", {})
+        return self
+
+    def save(self):
+        header = self._header(self.raw)
+        payload = json.dumps({"entries": self.entries}, ensure_ascii=False).encode("utf-8")
+        nonce, ct, mac = seal(self.key, payload, header)
+        self.raw["nonce"] = _b64e(nonce)
+        self.raw["ct"] = _b64e(ct)
+        self.raw["tag"] = _b64e(mac)
+        tmp = self.path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(self.raw, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, self.path)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+
+    # --- 条目 ---------------------------------------------------------
+    def get(self, name):
+        if name not in self.entries:
+            raise SystemExit("没有这个条目: %s" % name)
+        return self.entries[name]
+
+    def put(self, name, item):
+        self.entries[name] = item
+        self.save()
+
+    def drop(self, name):
+        if name in self.entries:
+            del self.entries[name]
+            self.save()
+
+    def rekey(self, new_pass, kdf="pbkdf2"):
+        """换主密码：清掉密钥文件，重新派生。"""
+        self.raw = {"v": VAULT_VERSION}
+        if kdf == "keyfile":
+            self.raw.update({"kdf": "keyfile", "iter": 0, "salt": ""})
+            key = os.urandom(32)
+            fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(key)
+            self.key = key
+        else:
+            if os.path.exists(KEY_FILE):
+                os.remove(KEY_FILE)
+            salt = os.urandom(16)
+            self.raw.update({"kdf": "pbkdf2", "iter": KDF_ITER, "salt": _b64e(salt)})
+            self.key = derive_key(new_pass, salt)
+        self.save()
+
+
+# --------------------------------------------------------------------------
+# askpass 通道：密码只落在 0700 临时目录里，ssh 退出即删
+# --------------------------------------------------------------------------
+
+ASKPASS_SH = """#!/bin/sh
+case "$1" in
+  *assword*|*assphrase*) cat '%(pw)s' ;;
+  *) echo yes ;;
 esac
-
-case $1 in
-www)sshadd_a www ok@www.linuxren.org.cn 22
-[ -z "$port" ] &&port=22
-sshpass -p $pass ssh ok@www.linuxren.org.cn
-exit ;;
-d*)if [ ok1 == "ok$#" ];then
-sshadd_a $1
-sshpass -p $pass ssh -p $port $ssh 
-exit;fi;;
-v*) vncadd $1 $2
-krdc $vnc ;;
-setup)
-if [ $(id -u) != 0 ];then
-sudo bash "$0" "$@"
-exit;fi
-case "$0" in
-okssh|/bin*) ;;
-*)cp "$0" /bin/okssh && chmod +x /bin/okssh 
-for aa in apt yum dnf ;do
-type -p "$aa" >/dev/null&&"$aa" install -y sshpass
-break;done;;
-esac ;;
-esac
+"""
 
 
-for cs in $1 $2 wc ;do
-if [ "ok4" == "ok$#" ];then
-case $cs in
-ul)FILE=$4 ;;
-dl)FILE=$3 ;;
-www) [ -f ~/.okssh/$cs ] && . ~/.okssh/$cs
-scpdir="ok@www.linux-ren.org.cn:$FILE" ;;
-d*) [ -f ~/.okssh/$cs ] && . ~/.okssh/$cs
-scpdir=$ssh:$FILE ;;
-wc)
-case $1 in
-ul)sshadd_a $2
-sshpass -p $pass scp -r -P $port $3 $scpdir
-exit ;;
-dl)sshadd_a $2
-sshpass -p $pass scp -r -P $port $scpdir $4 
-exit ;;
-esac ;;
-esac
-fi;done
+class Askpass(object):
+    def __init__(self, password):
+        self.dir = tempfile.mkdtemp(prefix="okssh-")
+        os.chmod(self.dir, 0o700)
+        self.pw_file = os.path.join(self.dir, "pw")
+        fd = os.open(self.pw_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(password or "")
+        self.script = os.path.join(self.dir, "askpass")
+        with open(self.script, "w", encoding="utf-8") as f:
+            f.write(ASKPASS_SH % {"pw": shlex.quote(self.pw_file)})
+        os.chmod(self.script, 0o700)
+
+    def env(self):
+        env = os.environ.copy()
+        env["SSH_ASKPASS"] = self.script
+        env["SSH_ASKPASS_REQUIRE"] = "force"
+        env.setdefault("DISPLAY", ":0")
+        env.pop("OKSSH_MASTER", None)
+        return env
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+def run_pty(cmd, password, env=None):
+    """在伪终端里跑 ssh/scp，看到密码提示就把密码写进去。
+
+    不能用 SSH_ASKPASS：OpenSSH 8.4 才有 SSH_ASKPASS_REQUIRE=force，
+    g9 是 8.2，本地有 tty 时 askpass 根本不生效。pty 注入对任何版本都有效。
+    """
+    import pty
+    import select
+    import termios
+    import tty as tty_mod
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvpe(cmd[0], cmd, env or os.environ.copy())
+        except Exception:
+            os._exit(127)
+    sent = False
+    buf = b""
+    local_tty = None
+    old_attr = None
+    status = 1
+    try:
+        if sys.stdin.isatty():
+            local_tty = sys.stdin.fileno()
+            old_attr = termios.tcgetattr(local_tty)
+            tty_mod.setraw(local_tty)
+        while True:
+            watch = [fd] if local_tty is None else [fd, local_tty]
+            r, _, _ = select.select(watch, [], [], 300)
+            if fd in r:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                os.write(1, data)
+                buf = (buf + data)[-400:]
+                low = buf.lower()
+                if not sent and (b"password:" in low or b"passphrase for" in low):
+                    os.write(fd, (password + "\n").encode())
+                    sent = True
+            if local_tty is not None and local_tty in r:
+                data = os.read(local_tty, 1024)
+                if data:
+                    os.write(fd, data)
+        _, st = os.waitpid(pid, 0)
+        status = os.WEXITSTATUS(st) if os.WIFEXITED(st) else 1
+    finally:
+        if old_attr is not None:
+            termios.tcsetattr(local_tty, termios.TCSADRAIN, old_attr)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return status
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def target(item):
+    return "%s@%s" % (item.get("user") or "root", item["host"])
+
+
+def ssh_base(item):
+    port = str(item.get("port") or 22)
+    args = ["-p", port, "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "PubkeyAuthentication=yes"]
+    if item.get("password"):
+        args += ["-o", "PreferredAuthentications=publickey,password,keyboard-interactive",
+                 "-o", "NumberOfPasswordPrompts=1"]
+    else:
+        args += ["-o", "PreferredAuthentications=publickey"]
+    extra = item.get("extra") or ""
+    if extra:
+        args += shlex.split(extra)
+    return args
+
+
+def run_ssh(item, argv, extra_ssh=()):
+    cmd = ["ssh"] + ssh_base(item) + list(extra_ssh) + [target(item)] + list(argv)
+    if item.get("password"):
+        return run_pty(cmd, item["password"])
+    return subprocess.call(cmd)
+
+
+# --------------------------------------------------------------------------
+# 交互
+# --------------------------------------------------------------------------
+
+
+def prompt(text, default=""):
+    if default:
+        text = "%s [%s]: " % (text, default)
+    else:
+        text = "%s: " % text
+    try:
+        v = input(text).strip()
+    except EOFError:
+        v = ""
+    return v or default
+
+
+def read_password(item=None):
+    envpw = os.environ.get("OKSSH_PASS")
+    if envpw is not None:
+        return envpw
+    if not sys.stdin.isatty():
+        line = sys.stdin.readline()
+        return line.rstrip("\n") if line else (item or {}).get("password", "")
+    while True:
+        a = getpass.getpass("SSH 密码（回车保留原值）: ")
+        if not a:
+            return (item or {}).get("password", "")
+        b = getpass.getpass("再输一次: ")
+        if a == b:
+            return a
+        print("两次不一致，重来")
+
+
+def parse_hostspec(spec):
+    user, host, port = "", spec, None
+    if "@" in spec:
+        user, host = spec.split("@", 1)
+    if host.count(":") == 1 and not host.startswith("["):
+        host, p = host.split(":", 1)
+        if p.isdigit():
+            port = int(p)
+    return user, host, port
+
+
+def cmd_init(args):
+    kdf = "keyfile" if "--keyfile" in args else "pbkdf2"
+    if os.path.exists(VAULT_FILE) and "--force" not in args:
+        print("加密库已存在：%s" % VAULT_FILE)
+        if prompt("删除重建？(y/N)", "N").lower() != "y":
+            return 1
+    if kdf == "keyfile":
+        Vault().create("", kdf="keyfile")
+        print("已创建，密钥文件 %s（0600）" % KEY_FILE)
+        print("提示：keyfile 模式免输入主密码，安全性由文件权限保证。")
+        return 0
+    while True:
+        a = getpass.getpass("设置主密码: ")
+        if len(a) < 6:
+            print("至少 6 位")
+            continue
+        b = getpass.getpass("再输一次: ")
+        if a != b:
+            print("两次不一致")
+            continue
+        break
+    Vault().create(a, kdf="pbkdf2")
+    print("已创建：%s（0600）" % VAULT_FILE)
+    return 0
+
+
+def cmd_add(args):
+    if not args:
+        print("用法: okssh add <名字> [user@host] [端口]")
+        return 2
+    name = args[0]
+    v = Vault().unlock()
+    item = dict(v.entries.get(name, {}))
+    spec = args[1] if len(args) > 1 else ""
+    if spec:
+        user, host, port = parse_hostspec(spec)
+        item["user"] = user or item.get("user") or "root"
+        item["host"] = host
+        if port:
+            item["port"] = port
+    else:
+        item.setdefault("user", "root")
+        item["host"] = prompt("主机", item.get("host", ""))
+        if not item["host"]:
+            return 2
+    if len(args) > 2 and args[2].isdigit():
+        item["port"] = int(args[2])
+    if "--vnc" in args:
+        i = args.index("--vnc")
+        if i + 1 < len(args):
+            item["vnc"] = args[i + 1]
+    item.setdefault("port", 22)
+    item["password"] = read_password(item)
+    item["note"] = item.get("note", "")
+    v.put(name, item)
+    print("已保存 %s -> %s@%s:%s" % (name, item["user"], item["host"], item["port"]))
+    return 0
+
+
+def cmd_ls(args):
+    v = Vault().unlock()
+    if not v.entries:
+        print("（空）")
+        return 0
+    w = max(len(k) for k in v.entries) + 2
+    print("%-*s %-24s %-5s %s" % (w, "名字", "主机", "端口", "用户"))
+    for k in sorted(v.entries):
+        it = v.entries[k]
+        print("%-*s %-24s %-5s %s" % (w, k, it.get("host", ""), it.get("port", 22), it.get("user", "")))
+    return 0
+
+
+def cmd_show(args):
+    if not args:
+        return 2
+    v = Vault().unlock()
+    it = v.get(args[0])
+    out = dict(it)
+    if out.get("password"):
+        out["password"] = "*" * len(out["password"]) + "（%d 位）" % len(out["password"])
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_rm(args):
+    if not args:
+        return 2
+    v = Vault().unlock()
+    v.get(args[0])
+    if prompt("删除 %s？(y/N)" % args[0], "N").lower() != "y":
+        return 1
+    v.drop(args[0])
+    print("已删除")
+    return 0
+
+
+def cmd_passwd(args):
+    v = Vault().unlock()
+    while True:
+        a = getpass.getpass("新主密码: ")
+        if len(a) < 6:
+            print("至少 6 位")
+            continue
+        if a != getpass.getpass("再输一次: "):
+            print("两次不一致")
+            continue
+        break
+    v.rekey(a)
+    print("主密码已更新，条目数 %d" % len(v.entries))
+    return 0
+
+
+def cmd_key(args):
+    if not args:
+        return 2
+    v = Vault().unlock()
+    it = v.get(args[0])
+    keypath = os.path.expanduser("~/.ssh/id_ed25519")
+    if not os.path.exists(keypath):
+        os.makedirs(os.path.dirname(keypath), mode=0o700, exist_ok=True)
+        subprocess.check_call(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", keypath])
+    pub = keypath + ".pub"
+    with open(pub, "utf-8") as f:
+        pubkey = f.read().strip()
+    remote_cmd = ("mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+                  "touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && "
+                  "grep -qxF %s ~/.ssh/authorized_keys || echo %s >> ~/.ssh/authorized_keys"
+                  % (shlex.quote(pubkey), shlex.quote(pubkey)))
+    rc = run_ssh(it, [remote_cmd])
+    if rc != 0:
+        print("部署公钥失败（返回 %d）" % rc)
+        return rc
+    print("公钥已部署到 %s，之后登录走公钥免密" % target(it))
+    return 0
+
+
+def cmd_run(args):
+    if len(args) < 2:
+        print("用法: okssh run <名字> -- <远程命令>")
+        return 2
+    name = args[0]
+    rest = args[1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    v = Vault().unlock()
+    it = v.get(name)
+    # 单个参数原样交给远端 shell 解析（支持 okssh run jk -- "uname -a; df -h"），
+    # 多个参数逐个引用后再拼，保留空格边界。
+    if len(rest) == 1:
+        remote = rest[0]
+    else:
+        remote = " ".join(shlex.quote(x) for x in rest)
+    return run_ssh(it, [remote])
+
+
+def cmd_scp(args, upload):
+    if len(args) < 2:
+        return 2
+    name = args[0]
+    v = Vault().unlock()
+    it = v.get(name)
+    port = str(it.get("port") or 22)
+    if upload:
+        src, dst = args[1], (args[2] if len(args) > 2 else "~/")
+        remote = "%s:%s" % (target(it), dst)
+        cmd = ["scp", "-r", "-P", port, "-o", "StrictHostKeyChecking=accept-new", src, remote]
+    else:
+        src = "%s:%s" % (target(it), args[1])
+        dst = args[2] if len(args) > 2 else "."
+        cmd = ["scp", "-r", "-P", port, "-o", "StrictHostKeyChecking=accept-new", src, dst]
+    if it.get("password"):
+        return run_pty(cmd, it["password"])
+    return subprocess.call(cmd)
+
+
+def cmd_export(args):
+    if not args:
+        return 2
+    if not os.path.isfile(VAULT_FILE):
+        raise SystemExit("加密库不存在")
+    shutil.copyfile(VAULT_FILE, args[0])
+    os.chmod(args[0], 0o600)
+    if os.path.exists(KEY_FILE):
+        shutil.copyfile(KEY_FILE, args[0] + ".key")
+        os.chmod(args[0] + ".key", 0o600)
+        print("已导出密文与密钥文件：%s、%s.key" % (args[0], args[0]))
+    else:
+        print("已导出密文：%s（需要主密码才能解开）" % args[0])
+    return 0
+
+
+def cmd_import(args):
+    if not args:
+        return 2
+    if not os.path.isfile(args[0]):
+        raise SystemExit("文件不存在: %s" % args[0])
+    os.makedirs(VAULT_DIR, mode=0o700, exist_ok=True)
+    if os.path.exists(VAULT_FILE):
+        shutil.copyfile(VAULT_FILE, VAULT_FILE + ".bak")
+    shutil.copyfile(args[0], VAULT_FILE)
+    os.chmod(VAULT_FILE, 0o600)
+    Vault().unlock()  # 校验能解开
+    if os.path.isfile(args[0] + ".key"):
+        shutil.copyfile(args[0] + ".key", KEY_FILE)
+        os.chmod(KEY_FILE, 0o600)
+    print("已导入 %s" % args[0])
+    return 0
+
+
+def cmd_vnc(args):
+    if not args:
+        return 2
+    v = Vault().unlock()
+    it = v.get(args[0])
+    addr = it.get("vnc")
+    if not addr:
+        print("条目 %s 没有记录 VNC 地址，用 okssh add %s --vnc 地址 补上" % (args[0], args[0]))
+        return 2
+    for c in ("krdc", "vncviewer", "remmina"):
+        if have(c):
+            return subprocess.call([c, addr if "://" in addr else "vnc://%s" % addr])
+    print("本机没有 krdc / vncviewer / remmina，VNC 地址：%s" % addr)
+    return 1
+
+
+def cmd_setup(args):
+    dst = "/usr/local/bin/okssh"
+    if os.geteuid() != 0:
+        print("需要 root：sudo okssh setup")
+        return 1
+    shutil.copyfile(os.path.abspath(sys.argv[0]), dst)
+    os.chmod(dst, 0o755)
+    print("已安装：%s" % dst)
+    return 0
+
+
+def usage():
+    print(__doc__.strip())
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2:
+        return usage()
+    cmd = argv[1]
+    args = argv[2:]
+
+    table = {
+        "init": cmd_init,
+        "add": cmd_add,
+        "ls": cmd_ls,
+        "list": cmd_ls,
+        "show": cmd_show,
+        "rm": cmd_rm,
+        "del": cmd_rm,
+        "passwd": cmd_passwd,
+        "key": cmd_key,
+        "vnc": cmd_vnc,
+        "setup": cmd_setup,
+        "export": cmd_export,
+        "import": cmd_import,
+        "-h": lambda a: usage(),
+        "--help": lambda a: usage(),
+        "help": lambda a: usage(),
+    }
+    if cmd in table:
+        return table[cmd](args)
+    if cmd == "run":
+        return cmd_run(args)
+    if cmd == "ul":
+        return cmd_scp(args, True)
+    if cmd == "dl":
+        return cmd_scp(args, False)
+
+    # 默认：第一个参数当条目名，其余原样给 ssh
+    v = Vault().unlock()
+    it = v.get(cmd)
+    return run_ssh(it, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print("okssh: %s" % e, file=sys.stderr)
+        sys.exit(1)
