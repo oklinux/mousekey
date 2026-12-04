@@ -1,435 +1,980 @@
-#!/bin/bash
-# okpkg - 在 Slackware 上安装 deb 包
-# 思路：deb 解包 -> 按 Slackware 布局重打成 txz -> installpkg/upgradepkg
-# 用法：
-#   okpkg <包名.deb>      转换并安装单个 deb
-#   okpkg xzdeb [参数]    爬 apt 仓库索引（沿用原逻辑，生成 .down 脚本）
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""okpkg —— 在 Slackware 上装 deb 包
 
-if [ -f /etc/okpkg.conf ]; then
-	. /etc/okpkg.conf
-elif [ "$(id -u)" = 0 ]; then
-	sed -E '1,/\/build\/data/d' "$0" >/etc/okpkg.conf
-fi
+思路没变：deb 先拆开，按 Slackware 布局重新打成 txz，再交给
+installpkg / upgradepkg。老版靠 ar + tar + sed 一串管道拼出来，路径和
+字段全靠字符串切割；这版把每一步都换成结构化实现，并且：
 
-#============================ 仓库抓取（原逻辑） ============================
+  * deb 的 ar 容器自己解析，系统没有 binutils 也能跑；
+  * control 按 deb822 解析，Description 这种多行字段不会再被截断；
+  * 安全检查用路径模式表，命中项逐条列出，方便判断；
+  * xzdeb 抓索引改成解析 Packages 字段，不再靠 sed 从 HTML 里抠 href。
 
-xzdeb() {
-	dq=$(pwd)
-	debmc=""
-	mkdir -p /var/okpkg/.look
-	cd /var/okpkg/.look || exit 1
-	sd=/dev/shm/okapps-list.look
-	if [ ! -f "$sd" ]; then
-		rm -f ./*Packages ./*.deb
-	fi
-	echo "sleep 85533;rm $sd" >"$sd"
-	sh "$sd" &
-	echo "$JX" | while read -r ja jb jc jd je; do
-		if [ -n "$jc" ] && [ -n "$jd" ]; then
-			xzdeb1 "$jb/dists/$jc/$jd/binary-i386/Packages-$je"
-			xzdeb1 "$jb/dists/$jc/$jd/binary-amd64/Packages-$je"
-			xzdeb1 "$jb/dists/$jc/$jd/binary-mips64le/Packages-$je"
-			xzdeb1 "$jb/dists/$jc/$jd/binary-loong64/Packages-$je"
-		fi
-	done
-	for i in $XZAPP; do
-		xzdeb1 "$i"
-	done
-	for c in *.down; do
-		case "$c" in
-		*_*)
-			b=$(echo "$c" | sed -e 's/_.*_//g')
-			b=$(echo "$b" | sed -e 's/_.*.\.deb//g')
-			mv "$c" "$b"
-			;;
-		esac
-	done
-	down=1
-	for c in "$1"*.down; do
-		if [ -f "$c" ]; then
-			echo "$c ?"
-			read -r u
-			if [ "$u" == "y" ]; then
-				sh "$c"
-				c=$(echo "$c" | sed -e 's/\.down//g')
-				installdeb "$c"
-			fi
-		fi
-	done
-	cd "$dq" || exit 1
+用法：
+  okpkg install foo.deb     转换并安装（等价于 okpkg foo.deb）
+  okpkg convert foo.deb     只转换，输出 txz 路径
+  okpkg check foo.deb       只解包做安全检查，不打包不安装
+  okpkg get 名字|URL        下载 + 转包 + 安装，一条命令走完（-y 免询问）
+  okpkg get 名字 --no-install  只下载转换
+  okpkg xzdeb [关键字]      爬索引，生成 .down 下载脚本，确认后下载并转换
+  okpkg config              显示仓库配置
+  okpkg repo                显示仓库配置
+  okpkg repo <根地址>       写入龙芯应用合作社的整组源（8 个架构目录）
+  okpkg repo --reset        删掉 ~/.okpkg.conf，回到内置缺省
+
+配置，~/.okpkg.conf 或 /etc/okpkg.conf：
+  JX="名字 仓库根 发行版 组件 Packages后缀       # Debian 式
+      名字 仓库根 子目录    Packages后缀         # 扁平仓库（合作社就是这种）
+      第二行 ..."
+  XZAPP="额外的 Packages-url1 Packages-url2"
+
+没配置时按内置缺省走龙芯应用合作社（qn.oukan.online 的 lroapps /
+lroapps-libs 扁平源）；索引取 .gz 失败会自动回退未压缩的 Packages。
+"""
+
+import argparse
+import fnmatch
+import gzip
+import hashlib
+import io
+import lzma
+import os
+import platform
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+STATE_DIR = os.path.expanduser("~/.okpkg")
+ARCH_ALIASES = {
+    "amd64": "x86_64",
+    "i386": "i586",
+    "i486": "i586",
+    "i586": "i586",
+    "i686": "i586",
+    "arm64": "aarch64",
+    "armel": "arm",
+    "armhf": "arm",
+    "loongarch64": "loong64",
+    "loong64": "loong64",
+    "mips64el": "mips64el",
+    "all": "noarch",
 }
+DIST_ARGS = ["i386", "amd64", "mips64le", "loong64"]
 
-deblook() {
-	if [ ! -f "/var/okpkg/.look/look.list" ]; then
-		ls /var/okpkg/.look/ | sed -e 's/\.look//g' >>"/var/okpkg/.look/look.list"
-		rm -f /var/okpkg/.look/*.look
-	fi
-	sed -i 's/\./-/g' "/var/okpkg/.look/look.list"
-	l=$(basename "$1" | sed -e 's/\./-/g')
-	lo=$(sed -n "/^$l/p" "/var/okpkg/.look/look.list")
-	[ -z "$lo" ] && echo "$l" >>"/var/okpkg/.look/look.list"
-	[ -n "$lo" ] && echo 1
-}
+# 顶层出现即判危险
+SYSTEM_TOPDIRS = ["bin", "sbin", "lib", "lib64", "boot", "sys", "proc", "dev"]
 
-xzdeb1() {
-	case $1 in
-	*--nodown--*)
-		url=$(echo "$1" | sed -e 's:--nodown--.*::g')
-		nodown=$(echo "$1" | sed -e 's/.*--nodown--//g')
-		nodown="$(echo "$nodown" | sed -e 's:/: :g')"
-		xzdeb1 "$url"
-		nodown=""
-		;;
-	dir-*|*-/-)
-		preurl=$(echo "$1" | sed -e 's/dir-http/http/g')
-		rrl=$(echo "$preurl" | sed -e 's:-/-.*:/:g')
-		for name in [a-z] [0-9] lib[a-z]; do
-			kkdeblb=$(curl "$preurl" | sed -n ":$name/\":p" |
-				sed -e 's/.*href="//g' |
-				sed -e 's/".*//g' |
-				sed -e 's/<.*//g')
-			for ci in $kkdeblb; do
-				xzdeb1 "$rrl$ci-/-$rrl"
-			done
-		done
-		;;
-	*-/-*)
-		ia=$(echo "$1" | sed -e 's:.*-/-::g')
-		ib=$(echo "$1" | sed -e 's:-/-.*:/:g')
-		kkdeblb=$(curl "$ib" | sed -n "/$ia/p" |
-			sed -e 's/.*href="//g' |
-			sed -e 's/".*//g' |
-			sed -e 's/<.*//g')
-		for ci in $kkdeblb; do
-			xzdeb1 "$ib$ci"
-		done
-		;;
-	*/|deb-*)
-		url=$(echo "$1" | sed -e 's/deb-http/http/g')
-		deblb=$(curl "$url" | sed -n "/\.deb\"/p")
-		deblb=$(echo "$deblb" | sed -e 's/deb".*/deb/g')
-		deblb=$(echo "$deblb" | sed -e "s/.*href=\"//g")
-		deblb=$(echo "$deblb" | sed -e "s/.*\"http/http/g")
-		ic=$url
-		xzdeb1 deb
-		;;
-	*/dists*)
-		ia=$(echo "$1" | sed -e 's:.*Packages-::g')
-		ib=$(echo "$1" | sed -e 's:Packages-.*:Packages:g')
-		ic=$(echo "$1" | sed -e 's:/dists/.*:/:g')
-		id=$(echo "$ib" | sed -e 's:[/|\:]:-:g')
-		[ ! -f "$id" ] && curl "$ib" >"$id" 2>/dev/null
-		for deblb in $(cat "$id" | sed -n "/Filename:/p" | sed -e "s/Filename://g"); do
-			case $deblb in
-			*/$ia*) xzdeb1 deb ;;
-			esac
-		done
-		;;
-	deb)
-		echo "$deblb" >>"$ML/.DEB.LIST"
-		cd /var/okpkg/.look || exit 1
-		for d in $deblb; do
-			case "$d" in
-			*_ppc*|*_armhf*) ;;
-			http*)
-				c=$(basename "$d")
-				if [ -z "$(deblook "$c")" ]; then
-					echo "[ ! -f \"$c\" ] && wget -c -N \"$d\" && $0 $c" >"$c.down"
-				fi
-				;;
-			*)
-				c=$(basename "$d")
-				for i in $nodown; do
-					case "$c" in
-					$i*) deblook "$c" ;;
-					esac
-				done
-				if [ -z "$(deblook "$c")" ]; then
-					echo "[ ! -f \"$c\" ] && wget -c -N \"$ic$d\" && $0 $c" >"$c.down"
-				fi
-				;;
-			esac
-		done
-		;;
-	esac
-}
+# 相对路径模式，命中即判危险（* 可跨目录，正好符合原意）
+SYSTEM_PATTERNS = [
+    # 内核模块
+    "lib/modules/*", "lib64/modules/*", "usr/lib/modules/*",
+    # 基础 C 库与动态链接器
+    "*/libc.so*", "*/libc-*.so*", "*/ld-*.so*", "*/ld-linux*",
+    "*/libpthread*", "*/libdl.so*", "*/librt.so*", "*/libm.so*",
+    "*/libcrypt.so*", "*/libsystemd*", "*/libselinux.so*",
+    "*/libgcc_s.so*", "*/libstdc++.so*", "*/libresolv.so*",
+    "*/libnss_files*", "*/libnss_dns*",
+    # shell / init / 包管理器
+    "bin/bash", "bin/sh", "sbin/init", "usr/bin/bash", "usr/bin/sh",
+    "usr/sbin/init", "usr/bin/systemd", "bin/systemd",
+    "usr/bin/dpkg", "usr/bin/apt", "usr/bin/apt-*", "usr/bin/dpkg-*",
+    "usr/bin/installpkg", "sbin/installpkg",
+    # Qt（只拦系统位置，应用私有目录里的不算）
+    "usr/lib/libQt*.so*", "lib/libQt*.so*",
+    "usr/lib/*-linux-*/libQt*.so*", "lib/*-linux-*/libQt*.so*",
+    "usr/lib/qt5/*", "usr/lib/qt6/*", "usr/lib/qt/*",
+    "usr/lib/*-linux-*/qt5/*", "usr/lib/*-linux-*/qt6/*",
+    # GTK / GLib
+    "*/libgtk-*.so*", "*/libgdk-*.so*", "*/libgdk_pixbuf*",
+    "*/libglib-*.so*", "*/libgobject-*.so*", "*/libgio-*.so*",
+    "*/libgmodule-*.so*", "*/libpango*", "*/libcairo*", "*/libatk*",
+    "*/libgraphene*", "*/gtk-2.0/*", "*/gtk-3.0/*", "*/gtk-4.0/*",
+    # Xorg / X11
+    "*/libX11*", "*/libXext*", "*/libXrender*", "*/libXt*", "*/libXtst*",
+    "*/libxcb*", "*/libXau*", "*/libXdmcp*", "*/libXfixes*",
+    "*/libXcomposite*", "*/libXdamage*", "*/libXrandr*", "*/libXi*",
+    "*/libXcursor*", "*/libXinerama*", "*/libGL.so*", "*/libGLX*",
+    "*/libEGL*", "*/libGLdispatch*", "*/libGLU*", "*/libxkbcommon*",
+    "*/xorg/*", "*/X11/*", "*/Xorg", "*/Xwayland",
+    # Wayland
+    "*/libwayland*", "*/wayland/*",
+    # KDE / Plasma
+    "*/libKF5*", "*/libKF6*", "*/libKDE*", "*/libplasma*", "*/libkwin*",
+    "*/kf5/*", "*/kf6/*", "*/plasma/*", "*/startkde*", "*/plasmashell*",
+    "*/kwin*", "*/kde4/*", "*/kde5/*", "*/kde6/*",
+    # GNOME
+    "*/libgnome*", "*/libmutter*", "*/libgjs*", "*/libclutter*",
+    "*/gnome-shell*", "*/gnome-session*", "*/gnome-settings*", "*/gnome/*",
+    "*/startgnome*", "*/mutter*", "*/gjs/*",
+    # D-Bus
+    "*/libdbus-*", "*/dbus-1/*",
+]
 
-#============================ deb -> Slackware 包 ============================
 
-# 取 control 字段：meta_get <字段> <control文件>
-meta_get() {
-	sed -n "s/^$2: //p" "$1" | head -1 | sed 's/[[:space:]]*$//'
-}
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    return code
 
-# deb 架构名 -> Slackware 架构名
-map_arch() {
-	case "$1" in
-	amd64) echo x86_64 ;;
-	i386|i486|i586|i686) echo i586 ;;
-	arm64) echo aarch64 ;;
-	armel|armhf) echo arm ;;
-	loongarch64|loong64) echo loong64 ;;
-	mips64el) echo mips64el ;;
-	all) echo noarch ;;
-	*) echo "$1" ;;
-	esac
-}
 
-# 按压缩后缀解 tar 包：extract_tar <tarball> <目标目录>
-extract_tar() {
-	case "$1" in
-	*.tar.xz|*.txz) tar -xJf "$1" -C "$2" ;;
-	*.tar.gz|*.tgz) tar -xzf "$1" -C "$2" ;;
-	*.tar.zst|*.tar.zstd) tar --zstd -xf "$1" -C "$2" ;;
-	*.tar) tar -xf "$1" -C "$2" ;;
-	*)
-		echo "不支持的压缩格式：$1（需要支持 zstd 的 tar）" >&2
-		return 1
-		;;
-	esac
-}
+# --------------------------------------------------------------------------
+# deb 容器：自己解 ar，不依赖 binutils
+# --------------------------------------------------------------------------
 
-# 生成标准 slack-desc：gen_slack_desc <包名> <描述> <输出文件>
-gen_slack_desc() {
-	pn=$1
-	desc=$2
-	out=$3
-	ruler="           |-----handy-ruler------------------------------------------------------|"
-	{
-		echo "$ruler"
-		echo "$pn:"
-		echo "$pn: Package: $pn"
-		echo "$pn:"
-		if [ -n "$desc" ]; then
-			echo "$desc" | fold -s -w 70 | sed "s/^/$pn: /"
-		else
-			echo "$pn: (no description)"
-		fi
-		echo "$pn:"
-	} >"$out"
-}
 
-# 安全检查：包内若含系统组件、重要库或桌面环境（Qt/GTK/Xorg/Wayland/KDE/GNOME），
-# 判定该包不可用
-check_system_components() {
-	root=$1
-	hits=""
+def ar_members(path):
+    """返回 [(名字, 字节内容)]，只认 GNU ar 的普通格式。"""
+    with open(path, "rb") as f:
+        if f.read(8) != b"!<arch>\n":
+            raise ValueError("不是 ar 归档（deb 头部不对）")
+        out = []
+        while True:
+            hdr = f.read(60)
+            if len(hdr) < 60:
+                break
+            name = hdr[0:16].decode("utf-8", "replace").strip()
+            try:
+                size = int(hdr[48:58].decode("ascii").strip() or 0)
+            except ValueError:
+                break
+            data = f.read(size)
+            if size % 2:
+                f.read(1)
+            name = name.rstrip("/")
+            if name.startswith("#1/"):
+                n = int(name[3:])
+                name, data = data[:n].decode("utf-8", "replace"), data[n:]
+            out.append((name, data))
+    return out
 
-	for p in bin sbin lib lib64 boot sys proc dev; do
-		if [ -e "$root/$p" ]; then
-			hits="$hits $p/"
-		fi
-	done
 
-	while IFS= read -r f; do
-		rel=${f#"$root/"}
-		case "$rel" in
-		lib/modules/*|lib64/modules/*|usr/lib/modules/*)
-			hits="$hits $rel" ;;
-		*/libc.so*|*/libc-*.so*|*/ld-*.so*|*/ld-linux*|*/libpthread*|*/libdl.so*|\
-		*/librt.so*|*/libm.so*|*/libcrypt.so*|*/libsystemd*|*/libselinux.so*|\
-		*/libgcc_s.so*|*/libstdc++.so*|*/libresolv.so*|*/libnss_files*|*/libnss_dns*)
-			hits="$hits $rel" ;;
-		bin/bash|bin/sh|sbin/init|usr/bin/bash|usr/bin/sh|usr/sbin/init|\
-		usr/bin/systemd|bin/systemd|usr/bin/dpkg|usr/bin/apt|usr/bin/apt-*|\
-		usr/bin/dpkg-*|usr/bin/installpkg|sbin/installpkg)
-			hits="$hits $rel" ;;
-		# Qt：只拦系统位置的 Qt，应用自带（/opt/应用、应用私有目录里的 qt）不算
-		usr/lib/libQt*.so*|lib/libQt*.so*|\
-		usr/lib/*-linux-*/libQt*.so*|lib/*-linux-*/libQt*.so*|\
-		usr/lib/qt5/*|usr/lib/qt6/*|usr/lib/qt/*|\
-		usr/lib/*-linux-*/qt5/*|usr/lib/*-linux-*/qt6/*)
-			hits="$hits $rel" ;;
-		# GTK / GLib 系
-		*/libgtk-*.so*|*/libgdk-*.so*|*/libgdk_pixbuf*|*/libglib-*.so*|\
-		*/libgobject-*.so*|*/libgio-*.so*|*/libgmodule-*.so*|*/libpango*|\
-		*/libcairo*|*/libatk*|*/libgraphene*|*/gtk-2.0/*|*/gtk-3.0/*|*/gtk-4.0/*)
-			hits="$hits $rel" ;;
-		# Xorg / X11
-		*/libX11*|*/libXext*|*/libXrender*|*/libXt*|*/libXtst*|\
-		*/libxcb*|*/libXau*|*/libXdmcp*|*/libXfixes*|*/libXcomposite*|\
-		*/libXdamage*|*/libXrandr*|*/libXi*|*/libXcursor*|*/libXinerama*|\
-		*/libGL.so*|*/libGLX*|*/libEGL*|*/libGLdispatch*|*/libGLU*|\
-		*/libxkbcommon*|*/xorg/*|*/X11/*|*/Xorg|*/Xwayland)
-			hits="$hits $rel" ;;
-		# Wayland
-		*/libwayland*|*/wayland/*)
-			hits="$hits $rel" ;;
-		# KDE / Plasma
-		*/libKF5*|*/libKF6*|*/libKDE*|*/libplasma*|*/libkwin*|\
-		*/kf5/*|*/kf6/*|*/plasma/*|*/startkde*|*/plasmashell*|*/kwin*|\
-		*/kde4/*|*/kde5/*|*/kde6/*)
-			hits="$hits $rel" ;;
-		# GNOME
-		*/libgnome*|*/libmutter*|*/libgjs*|*/libclutter*|\
-		*/gnome-shell*|*/gnome-session*|*/gnome-settings*|*/gnome/*|\
-		*/startgnome*|*/mutter*|*/gjs/*)
-			hits="$hits $rel" ;;
-		# D-Bus / 其它桌面基础设施
-		*/libdbus-*|*/dbus-1/*)
-			hits="$hits $rel" ;;
-		esac
-	done < <(find "$root" -type f -o -type l)
+def unpack_deb(deb, workdir):
+    members = ar_members(deb)
+    info = {"control": None, "data": None}
+    for name, data in members:
+        if name.startswith("control.tar"):
+            info["control"] = (name, data)
+        elif name.startswith("data.tar"):
+            info["data"] = (name, data)
+    if not info["control"] or not info["data"]:
+        raise ValueError("deb 结构不完整，缺少 control.tar.* 或 data.tar.*")
+    for key, sub in (("control", "ctrl"), ("data", "root")):
+        name, data = info[key]
+        dest = os.path.join(workdir, sub)
+        os.makedirs(dest, exist_ok=True)
+        extract_archive(name, data, dest)
+    return info
 
-	if [ -n "$hits" ]; then
-		echo "安全检查失败：包含系统组件或重要库，该包不可用。命中项：" >&2
-		for h in $hits; do
-			echo "  $h" >&2
-		done
-		return 1
-	fi
-}
 
-# 核心转换：在临时目录中完成 deb 解包、布局重建、txz 打包
-build_slack_pkg() {
-	work=$1
-	cd "$work" || return 1
+def extract_archive(name, data, dest):
+    """按后缀解 tar；zstd 交给系统 tar，其余用 tarfile。"""
+    if name.endswith((".tar.zst", ".tar.zstd")):
+        if not shutil.which("tar"):
+            raise ValueError("需要系统 tar 才能解 zstd：%s" % name)
+        tmp = os.path.join(tempfile.mkdtemp(prefix="okpkg-zst-"), name)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        try:
+            subprocess.check_call(["tar", "--zstd", "-xf", tmp, "-C", dest])
+        finally:
+            shutil.rmtree(os.path.dirname(tmp), ignore_errors=True)
+        return
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as t:
+        try:
+            t.extractall(dest, filter="fully_trusted")
+        except TypeError:  # Python < 3.12 没有 filter 参数
+            t.extractall(dest)
 
-	# 1. ar 解出 debian-binary / control.tar.* / data.tar.*
-	ct=$(ls control.tar.* 2>/dev/null | head -1)
-	dt=$(ls data.tar.* 2>/dev/null | head -1)
-	if [ -z "$ct" ] || [ -z "$dt" ]; then
-		echo "无法识别的 deb 结构（缺少 control/data tar）" >&2
-		return 1
-	fi
 
-	rm -rf ctrl root
-	mkdir ctrl root
-	extract_tar "$ct" ctrl || return 1
-	extract_tar "$dt" root || return 1
+# --------------------------------------------------------------------------
+# control 与元数据
+# --------------------------------------------------------------------------
 
-	# 安全检查：含系统组件或重要库直接判失败，不打包不安装
-	check_system_components root || return 1
 
-	meta=ctrl/control
-	if [ ! -f "$meta" ]; then
-		echo "control 文件缺失" >&2
-		return 1
-	fi
+def parse_control(text):
+    fields = {}
+    key = None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        if line[0] in (" ", "\t") and key:
+            fields[key] += "\n" + line.strip()
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip()
+            fields[key] = v.strip()
+    return fields
 
-	pkg=$(meta_get "$meta" Package)
-	ver=$(meta_get "$meta" Version)
-	darch=$(meta_get "$meta" Architecture)
-	desc=$(meta_get "$meta" Description)
-	deps=$(meta_get "$meta" Depends)
 
-	# 版本号清洗：去 epoch、把不能进包名的字符替换掉
-	clean_ver=$(echo "$ver" | sed -e 's/^[0-9]*://' -e 's/-/_/g' -e 's/:/_/g')
-	sarch=$(map_arch "$darch")
-	outname="${pkg}-${clean_ver}-${sarch}-1.txz"
+def map_arch(a):
+    return ARCH_ALIASES.get(a, a)
 
-	# 2. conffiles 改 .new，避免升级时覆盖用户配置
-	if [ -f ctrl/conffiles ]; then
-		while read -r cf; do
-			[ -z "$cf" ] && continue
-			cfpath="root/$cf"
-			if [ -f "$cfpath" ]; then
-				mv "$cfpath" "$cfpath.new"
-			fi
-		done <ctrl/conffiles
-	fi
 
-	# 3. install/ 元数据
-	mkdir -p root/install
-	gen_slack_desc "$pkg" "$desc" root/install/slack-desc
+def clean_version(v):
+    v = re.sub(r"^[0-9]+:", "", v)
+    return v.replace("-", "_").replace(":", "_")
 
-	# postinst -> doinst.sh；preinst 放最前面尽力执行；其余脚本仅留存
-	: >root/install/doinst.sh
-	echo "#!/bin/sh" >root/install/doinst.sh
-	if [ -f ctrl/preinst ]; then
-		echo "# 以下为 deb preinst，Slackware 无对应阶段，仅在 doinst 中尽力执行" >>root/install/doinst.sh
-		sed -n '1,$p' ctrl/preinst >>root/install/doinst.sh
-		echo >>root/install/doinst.sh
-	fi
-	if [ -f ctrl/postinst ]; then
-		sed -n '1,$p' ctrl/postinst >>root/install/doinst.sh
-	fi
-	chmod 755 root/install/doinst.sh
-	for s in prerm postrm; do
-		[ -f "ctrl/$s" ] && cp "ctrl/$s" "root/install/$pkg.$s"
-	done
 
-	# 4. 打包：优先 makepkg，没有就用 tar+xz
-	if command -v makepkg >/dev/null 2>&1; then
-		( cd root && makepkg -l y -c y "$work/$outname" ) || return 1
-	else
-		tar -C root -cJf "$work/$outname" . || return 1
-	fi
+def slack_desc(pkg, desc, width=70):
+    ruler = "           |-----handy-ruler------------------------------------------------------|"
+    lines = [ruler, "%s:" % pkg, "%s: Package: %s" % (pkg, pkg), "%s:" % pkg]
+    if desc:
+        body = desc.replace("\n", " ").strip()
+        while body:
+            lines.append("%s: %s" % (pkg, body[:width]))
+            body = body[width:]
+    else:
+        lines.append("%s: (no description)" % pkg)
+    lines.append("%s:" % pkg)
+    return "\n".join(lines) + "\n"
 
-	echo "$work/$outname"
-	[ -n "$deps" ] && echo "注意：该包声明依赖 $deps，本工具不做依赖求解，请先装好依赖。" >&2
-	return 0
-}
 
-installdeb() {
-	src=$1
-	if [ ! -f "$src" ]; then
-		echo "文件不存在：$src" >&2
-		return 1
-	fi
-	if ! command -v ar >/dev/null 2>&1; then
-		echo "缺少 ar（binutils），无法解 deb" >&2
-		return 1
-	fi
+# --------------------------------------------------------------------------
+# 安全检查
+# --------------------------------------------------------------------------
 
-	work=$(mktemp -d /tmp/okpkg.XXXXXX)
-	cp "$src" "$work/"
-	(
-		cd "$work" && ar -x "$(basename "$src")"
-	) || { echo "ar 解包失败" >&2; rm -rf "$work"; return 1; }
 
-	txz=$(build_slack_pkg "$work") || { rm -rf "$work"; return 1; }
-	echo "已生成 Slackware 包：$txz"
+def scan_danger(root):
+    hits = []
+    for d in SYSTEM_TOPDIRS:
+        if os.path.exists(os.path.join(root, d)):
+            hits.append(d + "/")
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            for pat in SYSTEM_PATTERNS:
+                if fnmatch.fnmatchcase(rel, pat):
+                    hits.append(rel)
+                    break
+    return hits
 
-	if [ "$(id -u)" != 0 ]; then
-		echo "非 root，无法自动安装；请用 root 执行 installpkg/upgradepkg。" >&2
-		# 包留在 /tmp 之外不便，移到当前目录
-		mv "$txz" ./ && rm -rf "$work"
-		return 1
-	fi
 
-	if command -v upgradepkg >/dev/null 2>&1; then
-		upgradepkg --install-new "$txz"
-	elif command -v installpkg >/dev/null 2>&1; then
-		installpkg "$txz"
-	else
-		echo "找不到 installpkg/upgradepkg，这不是 Slackware 系统？" >&2
-		rm -rf "$work"
-		return 1
-	fi
-	rm -rf "$work"
-}
+# --------------------------------------------------------------------------
+# 转换
+# --------------------------------------------------------------------------
 
-#============================ 入口 ============================
 
-usage() {
-	echo "用法："
-	echo "  okpkg <文件.deb>   转换并安装 deb"
-	echo "  okpkg xzdeb        爬 apt 仓库索引"
-}
+def build_txz(workdir, pkg):
+    out = os.path.join(workdir, "%s-%s-%s-1.txz" % (pkg["name"], pkg["version"], pkg["arch"]))
+    rootdir = os.path.join(workdir, "root")
+    if shutil.which("makepkg"):
+        subprocess.check_call(["makepkg", "-l", "y", "-c", "y", out], cwd=rootdir)
+        return out
 
-if [ -z "$1" ]; then
-	usage
-	exit 1
-fi
+    def norm(ti):
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = "root"
+        return ti
 
-case "$1" in
-xzdeb)
-	shift
-	xzdeb "$@"
-	;;
-*.deb)
-	installdeb "$1"
-	;;
--h|--help)
-	usage
-	;;
-*)
-	if [ -f "$1" ]; then
-		installdeb "$1"
-	else
-		usage
-		exit 1
-	fi
-	;;
-esac
+    with tarfile.open(out, "w:xz", preset=6) as t:
+        for name in sorted(os.listdir(rootdir)):
+            t.add(os.path.join(rootdir, name), arcname="./" + name, filter=norm)
+    return out
+
+
+def convert(deb, keep=False, force=False, quiet=False):
+    """返回生成的 txz 路径，失败抛异常。"""
+    if not os.path.isfile(deb):
+        raise ValueError("文件不存在：%s" % deb)
+    work = tempfile.mkdtemp(prefix="okpkg.")
+    try:
+        unpack_deb(deb, work)
+        root = os.path.join(work, "root")
+        hits = scan_danger(root)
+        if hits and not force:
+            raise ValueError("安全检查失败：包含系统组件或重要库，该包不可用。命中 %d 项：\n  %s"
+                             % (len(hits), "\n  ".join(hits[:30])))
+        if hits and force:
+            print("警告：--force 跳过安全检查，命中 %d 项" % len(hits), file=sys.stderr)
+
+        meta_path = os.path.join(work, "ctrl", "control")
+        if not os.path.isfile(meta_path):
+            raise ValueError("control 文件缺失")
+        with open(meta_path, "r", errors="replace") as f:
+            meta = parse_control(f.read())
+        name = meta.get("Package", "")
+        if not name:
+            raise ValueError("control 里没有 Package 字段")
+        pkg = {
+            "name": name,
+            "version": clean_version(meta.get("Version", "1.0")),
+            "arch": map_arch(meta.get("Architecture", "all")),
+            "desc": meta.get("Description", ""),
+            "deps": meta.get("Depends", ""),
+        }
+
+        # conffiles 改名 .new，升级时不会覆盖用户改过的配置
+        cf = os.path.join(work, "ctrl", "conffiles")
+        if os.path.isfile(cf):
+            with open(cf, "r", errors="replace") as f:
+                for line in f:
+                    rel = line.strip().lstrip("/")
+                    if not rel:
+                        continue
+                    target = os.path.join(root, rel)
+                    if os.path.isfile(target):
+                        os.rename(target, target + ".new")
+
+        inst = os.path.join(root, "install")
+        os.makedirs(inst, exist_ok=True)
+        with open(os.path.join(inst, "slack-desc"), "w", encoding="utf-8") as f:
+            f.write(slack_desc(pkg["name"], pkg["desc"]))
+
+        def script_lines(path):
+            with open(path, "r", errors="replace") as f:
+                lines = f.read().splitlines()
+            while lines and lines[0].startswith("#!"):
+                lines.pop(0)
+            return lines
+
+        doinst = ["#!/bin/sh"]
+        pre = os.path.join(work, "ctrl", "preinst")
+        if os.path.isfile(pre):
+            doinst.append("# 以下为 deb preinst，Slackware 无对应阶段，仅在 doinst 里尽力执行")
+            doinst.extend(script_lines(pre))
+        post = os.path.join(work, "ctrl", "postinst")
+        if os.path.isfile(post):
+            doinst.extend(script_lines(post))
+        doinst_path = os.path.join(inst, "doinst.sh")
+        with open(doinst_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(doinst) + "\n")
+        os.chmod(doinst_path, 0o755)
+
+        for s in ("prerm", "postrm"):
+            src = os.path.join(work, "ctrl", s)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(inst, "%s.%s" % (pkg["name"], s)))
+
+        txz = build_txz(work, pkg)
+        if pkg["deps"] and not quiet:
+            print("注意：该包声明依赖 %s，本工具不做依赖求解，请先装好。" % pkg["deps"],
+                  file=sys.stderr)
+
+        if keep:
+            dst = os.path.abspath(os.path.basename(txz))
+            shutil.move(txz, dst)
+            return dst
+        out = os.path.join(tempfile.gettempdir(), os.path.basename(txz))
+        shutil.move(txz, out)
+        os.chmod(out, 0o644)
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def install_pkg(txz):
+    if shutil.which("upgradepkg"):
+        return subprocess.call(["upgradepkg", "--install-new", txz])
+    if shutil.which("installpkg"):
+        return subprocess.call(["installpkg", txz])
+    print("找不到 installpkg / upgradepkg，这不是 Slackware 系统？", file=sys.stderr)
+    return 1
+
+
+# --------------------------------------------------------------------------
+# xzdeb：仓库索引
+# --------------------------------------------------------------------------
+
+
+# 内置缺省仓库：Loongnix 25 官方源（loong64）
+LOONGNIX25_ROOT = "https://pkg.loongnix.cn/loongnix/25"
+LOONGNIX25_JX = "\n".join(
+    "loongnix25 %s %s %s gz" % (LOONGNIX25_ROOT, suite, comp)
+    for suite, comp in [
+        ("loongnix-stable", "main"), ("loongnix-stable", "contrib"),
+        ("loongnix-stable", "non-free"), ("loongnix-security", "main"),
+        ("loongnix-thirdparty", "main"),
+    ])
+
+# 龙芯应用合作社 apt：扁平仓库，<根>/lroapps/<子目录>/Packages[.gz]
+DEFAULT_REPO_ROOT = "http://qn.oukan.online"
+COOP_DIRS = [
+    ("lroapps", "app-amd64"), ("lroapps", "app-arm64"), ("lroapps", "app-i386"),
+    ("lroapps", "mips-loongson"),
+    ("lroapps-libs", "app-amd64"), ("lroapps-libs", "app-arm64"),
+    ("lroapps-libs", "app-i386"), ("lroapps-libs", "mips-loongson"),
+]
+
+
+def coop_jx(root):
+    root = root.rstrip("/")
+    return "\n".join("loongapps %s/%s %s gz" % (root, repo, d) for repo, d in COOP_DIRS)
+
+
+def cmd_repo(args):
+    """okpkg repo [根地址|--reset]  查看/设置缺省仓库（龙芯应用合作社）。"""
+    conf = os.path.expanduser("~/.okpkg.conf")
+    if not args or args[0] in ("-s", "--show"):
+        cfg = load_config()
+        print("配置文件：%s（%s）" % (conf, "存在" if os.path.isfile(conf) else "不存在"))
+        print(cfg["JX"] or "  (空，将用缺省合作社源)")
+        return 0
+    if args[0] in ("--reset", "-r"):
+        if os.path.isfile(conf):
+            os.remove(conf)
+            print("已删除 %s" % conf)
+        return 0
+    jx = coop_jx(args[0])
+    old = ""
+    if os.path.isfile(conf):
+        with open(conf, "r", errors="replace") as f:
+            m = re.search(r"^\s*XZAPP=.*$", f.read(), re.M)
+            if m:
+                old = m.group(0)
+    with open(conf, "w") as f:
+        f.write('JX="%s"\n' % jx)
+        if old:
+            f.write(old + "\n")
+    os.chmod(conf, 0o644)
+    print("已写入 %s，%d 个源：" % (conf, len(COOP_DIRS)))
+    for line in jx.splitlines():
+        print("  " + line)
+    return 0
+
+
+def load_config():
+    cfg = {"JX": "", "XZAPP": "", "_builtin": False}
+    for path in (os.path.expanduser("~/.okpkg.conf"), "/etc/okpkg.conf"):
+        if not os.path.isfile(path):
+            continue
+        with open(path, "r", errors="replace") as f:
+            text = f.read()
+        for key in ("JX", "XZAPP"):
+            m = re.search(r"^\s*%s=(?:\"([^\"]*)\"|'([^']*)'|(\S+))" % key, text, re.M | re.S)
+            if m:
+                cfg[key] = m.group(1) or m.group(2) or m.group(3) or ""
+        break
+    if not cfg["JX"]:
+        cfg["JX"] = LOONGNIX25_JX
+        cfg["_builtin"] = True
+    return cfg
+
+
+def index_cache_path(url):
+    d = os.path.join(STATE_DIR, "idx")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return os.path.join(d, hashlib.md5(url.encode()).hexdigest() + ".list")
+
+
+def fetch_packages(url, refresh=False):
+    """取索引并解析。带 6 小时本地缓存（索引动辄 20 MB，不必每次重拉）。
+
+    先按配置的后缀取，失败再试未压缩的 Packages。
+    """
+    cache = index_cache_path(url)
+    if not refresh and os.path.isfile(cache):
+        age = time.time() - os.path.getmtime(cache)
+        if age < 6 * 3600:
+            with open(cache, "r", errors="replace") as f:
+                return parse_packages(f.read()), url
+    last = None
+    for u in (url, url.rsplit("/", 1)[0] + "/Packages"):
+        try:
+            text = http_get(u).decode("utf-8", "replace")
+            with open(cache, "w") as f:
+                f.write(text)
+            return parse_packages(text), u
+        except Exception as e:
+            last = e
+            if u.endswith("/Packages"):
+                break
+    if os.path.isfile(cache):
+        # 网络挂了就用旧缓存，总比什么都没有强
+        with open(cache, "r", errors="replace") as f:
+            return parse_packages(f.read()), url
+    raise last or IOError(url)
+
+
+def http_get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": "okpkg/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    if url.endswith(".gz"):
+        try:
+            return gzip.decompress(data)
+        except OSError:
+            return data
+    if url.endswith(".xz"):
+        try:
+            return lzma.decompress(data)
+        except lzma.LZMAError:
+            return data
+    if url.endswith(".zst"):
+        if shutil.which("zstd"):
+            p = subprocess.run(["zstd", "-dc"], input=data, stdout=subprocess.PIPE)
+            if p.returncode == 0:
+                return p.stdout
+        return data
+    return data
+
+
+def parse_packages(text):
+    """Packages 索引 -> [{字段: 值}]"""
+    items, cur, key = [], {}, None
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                items.append(cur)
+                cur, key = {}, None
+            continue
+        if line[0] in (" ", "\t") and key:
+            cur[key] += "\n" + line.strip()
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            key = k.strip()
+            cur[key] = v.strip()
+    if cur:
+        items.append(cur)
+    return items
+
+
+def http_list(url, timeout=30):
+    """抓目录页，返回页面里的 href 列表。"""
+    req = urllib.request.Request(url, headers={"User-Agent": "okpkg/2.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        html = r.read().decode("utf-8", "replace")
+    return re.findall(r'href="([^"]+)"', html)
+
+
+def walk_dir(url, depth, out, seen_dirs):
+    """裸目录（没有 Packages 索引）：逐层抓 href，收集 .deb。"""
+    if depth < 0 or url in seen_dirs:
+        return
+    seen_dirs.add(url)
+    try:
+        links = http_list(url)
+    except Exception as e:
+        print("跳过 %s（%s）" % (url, e), file=sys.stderr)
+        return
+    for href in links:
+        if href.startswith(("../", "?", "#", "/")) and not href.startswith("//"):
+            continue
+        full = urllib.parse.urljoin(url, href)
+        if full.endswith(".deb"):
+            out.append(full)
+        elif href.endswith("/") and depth > 0:
+            walk_dir(full, depth - 1, out, seen_dirs)
+
+
+def read_state(name):
+    path = os.path.join(STATE_DIR, name)
+    if not os.path.isfile(path):
+        return []
+    with open(path, "r", errors="replace") as f:
+        return [x.strip() for x in f if x.strip()]
+
+
+def append_state(name, lines):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(os.path.join(STATE_DIR, name), "a", encoding="utf-8") as f:
+        for line in lines:
+            f.write(line + "\n")
+
+
+def looks_valid_deb(path):
+    try:
+        names = [n for n, _ in ar_members(path)]
+        return any(n.startswith("control.tar") for n in names) and \
+            any(n.startswith("data.tar") for n in names)
+    except Exception:
+        return False
+
+
+def packages_name(suffix):
+    if suffix in ("", "raw", "plain", "-"):
+        return "Packages"
+    if suffix.startswith("."):
+        return "Packages" + suffix
+    return "Packages." + suffix
+
+
+def scan_index(keyword=""):
+    """扫所有配置的索引，返回 [{pkg,url,version,arch}]。
+
+    两种行格式：
+      5 字段  名字 根地址 发行版 组件 后缀   -> <根>/dists/<发行版>/<组件>/binary-<架构>/Packages[.后缀]
+      4 字段  名字 根地址 子目录 后缀        -> <根>/<子目录>/Packages[.后缀]（龙芯合作社这类扁平仓库）
+    """
+    cfg = load_config()
+    entries, seen, dirs = [], set(), []
+    ents = entries
+    for line in cfg["JX"].splitlines():
+        parts = shlex.split(line)
+        if not parts:
+            continue
+        if parts[0].startswith("dir-"):
+            dirs.append(parts[0][4:])
+            continue
+        if len(parts) < 4:
+            continue
+        if len(parts) == 4:
+            # 扁平仓库：名字 根地址 子目录 后缀，直接取 <根>/<子目录>/Packages[.后缀]
+            _name, base, sub, sfx = parts
+            base = base.rstrip("/")
+            fname = packages_name(sfx)
+            url = "%s/%s/%s" % (base, sub.strip("/"), fname)
+            try:
+                items, url = fetch_packages(url)
+            except Exception as e:
+                print("跳过 %s（%s）" % (url, e), file=sys.stderr)
+                continue
+            root = base + "/"
+            for it in items:
+                pkg = it.get("Package", "")
+                fn = it.get("Filename", "")
+                if not pkg or not fn or (pkg, sub) in seen:
+                    continue
+                if keyword and not pkg.startswith(keyword):
+                    continue
+                if fn.endswith(("_ppc", "_armhf")):
+                    continue
+                seen.add((pkg, sub))
+                ents.append({
+                    "pkg": pkg,
+                    "url": fn if fn.startswith("http") else root + fn.lstrip("/"),
+                    "version": it.get("Version", ""),
+                    "arch": it.get("Architecture", ""),
+                })
+            continue
+        _name, base, dist, comp, suffix = parts[:5]
+        base = base.rstrip("/")
+        fname = packages_name(suffix)
+        for arch in arch_order():
+            url = "%s/dists/%s/%s/binary-%s/%s" % (base, dist, comp, arch, fname)
+            try:
+                items, url = fetch_packages(url)
+            except Exception as e:
+                print("跳过 %s（%s）" % (url, e), file=sys.stderr)
+                continue
+            root = re.sub(r"/dists/.*", "/", url)
+            for it in items:
+                pkg = it.get("Package", "")
+                fn = it.get("Filename", "")
+                if not pkg or not fn or (pkg, arch) in seen:
+                    continue
+                if keyword and not pkg.startswith(keyword):
+                    continue
+                if fn.endswith(("_ppc", "_armhf")):
+                    continue
+                seen.add((pkg, arch))
+                entries.append({
+                    "pkg": pkg,
+                    "url": fn if fn.startswith("http") else root + fn.lstrip("/"),
+                    "version": it.get("Version", ""),
+                    "arch": it.get("Architecture", ""),
+                })
+    for d in dirs:
+        urls = []
+        walk_dir(d, 1, urls, set())
+        for u in urls:
+            b = os.path.basename(u)
+            stem = b[:-4] if b.endswith(".deb") else b
+            pkg = stem.split("_")[0]
+            if keyword and not pkg.startswith(keyword):
+                continue
+            if (pkg, "dir") in seen:
+                continue
+            seen.add((pkg, "dir"))
+            entries.append({"pkg": pkg, "url": u, "version": "", "arch": ""})
+    return entries
+
+
+def host_arch():
+    """本机架构，返回索引目录里用的名字（binary-<这个名字>）。"""
+    m = platform.machine().lower()
+    return {"x86_64": "amd64", "i686": "i386", "i586": "i386",
+            "aarch64": "arm64", "mips64": "mips64le",
+            "loongarch64": "loong64", "loong64": "loong64"}.get(m, m)
+
+
+def arch_order():
+    """本机架构排最前，其余照原顺序补齐。"""
+    ha = host_arch()
+    return [ha] + [a for a in DIST_ARGS if a != ha]
+
+
+def download(url, dest):
+    """流式下载，带百分比，写完再改名，断点残留用 .part。"""
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    part = dest + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": "okpkg/2.0"})
+    done = 0
+    with urllib.request.urlopen(req, timeout=60) as r:
+        total = int(r.headers.get("Content-Length") or 0)
+        with open(part, "wb") as f:
+            while True:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                f.write(chunk)
+                done += len(chunk)
+                if total:
+                    sys.stdout.write("\r  下载 %3d%%  %.1f / %.1f MB"
+                                     % (done * 100 // total, done / 1048576.0, total / 1048576.0))
+                    sys.stdout.flush()
+    sys.stdout.write("\r  下载完成 %.1f MB%s\n" % (done / 1048576.0, "" if total else "（未知大小）"))
+    os.replace(part, dest)
+    return dest
+
+
+def cmd_xzdeb(args):
+    ap = argparse.ArgumentParser(prog="okpkg xzdeb", add_help=False)
+    ap.add_argument("keyword", nargs="?", default="")
+    ap.add_argument("--nodown", default="", help="逗号分隔，只登记不下载")
+    ap.add_argument("--refresh", action="store_true", help="忽略已生成记录，重新扫")
+    ap.add_argument("--depth", type=int, default=1, help="裸目录递归层数")
+    ns = ap.parse_args(args)
+
+    cfg = load_config()
+    if not cfg["JX"] and not cfg["XZAPP"]:
+        print("没有仓库配置。请在 ~/.okpkg.conf 里写 JX=\"名字 仓库根 发行版 组件 Packages后缀\"")
+        return 2
+    os.makedirs(STATE_DIR, exist_ok=True)
+    look_dir = os.path.join(STATE_DIR, "look")
+    os.makedirs(look_dir, exist_ok=True)
+
+    entries = scan_index(ns.keyword)
+    if not entries:
+        print("索引里没有匹配的包（关键字：%s）" % (ns.keyword or "无"))
+        return 0
+
+    done = set() if ns.refresh else set(read_state("look.list"))
+    nodown = set(x for x in ns.nodown.split(",") if x)
+    todo = [e for e in entries
+            if ns.refresh or (e["pkg"] not in done and
+                              not os.path.exists(os.path.join(look_dir, e["pkg"] + ".down")))]
+    print("扫描到 %d 个包，新增 %d 个（已处理过 %d 个）"
+          % (len(entries), len(todo), len(entries) - len(todo)))
+    if not todo:
+        return 0
+
+    scripts = []
+    for e in todo:
+        if e["pkg"] in nodown:
+            append_state("DEB.LIST", [e["url"]])
+            print("  [只登记] %s" % e["pkg"])
+            continue
+        script = os.path.join(look_dir, e["pkg"] + ".down")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write('wget -c -N "%s"\n' % e["url"])
+        os.chmod(script, 0o755)
+        scripts.append(e)
+        print("  %-32s %s" % (e["pkg"], e["url"]))
+
+    if not scripts:
+        return 0
+    try:
+        ans = input("\n下载并转换这 %d 个？(y/N) " % len(scripts)).strip().lower()
+    except EOFError:
+        ans = ""
+    if ans != "y":
+        print("脚本在 %s，需要时执行。" % look_dir)
+        return 0
+
+    rc, ok_pkgs = 0, []
+    for e in scripts:
+        target = os.path.join(look_dir, os.path.basename(e["url"]))
+        print("== %s ==" % e["pkg"])
+        for attempt in (1, 2):
+            if not (os.path.isfile(target) and looks_valid_deb(target)):
+                try:
+                    download(e["url"], target)
+                except Exception as ex:
+                    print("下载失败：%s（%s）" % (e["url"], ex), file=sys.stderr)
+                    if attempt == 2:
+                        rc = 1
+                        break
+            if looks_valid_deb(target):
+                break
+            print("下载的 deb 不完整，重试（%d/2）" % attempt, file=sys.stderr)
+        if not looks_valid_deb(target):
+            rc = 1
+            continue
+        try:
+            txz = convert(target)
+        except Exception as ex:
+            print("转换失败：%s（%s）" % (target, ex), file=sys.stderr)
+            rc = 1
+            continue
+        print("已生成 %s" % txz)
+        ok_pkgs.append(e["pkg"])
+        append_state("DEB.LIST", [e["url"]])
+        if os.geteuid() == 0:
+            rc |= install_pkg(txz)
+
+    if ok_pkgs:
+        append_state("look.list", ok_pkgs)
+    print("完成：成功 %d 个" % len(ok_pkgs))
+    return rc
+
+
+def finish_deb(deb, keep=False, no_install=False):
+    """转换 + 安装，装完清掉 txz。"""
+    txz = convert(deb, keep=keep)
+    print("已生成 Slackware 包：%s" % txz)
+    if no_install:
+        return 0
+    if os.geteuid() != 0:
+        print("非 root，未安装。要安装请用 root 执行：installpkg %s" % txz, file=sys.stderr)
+        return 1
+    rc = install_pkg(txz)
+    if rc == 0 and not keep:
+        try:
+            os.remove(txz)
+        except OSError:
+            pass
+    return rc
+
+
+def cmd_get(args):
+    """下载 + 转包 + 安装，一条命令走完。"""
+    ap = argparse.ArgumentParser(prog="okpkg get", add_help=False)
+    ap.add_argument("target", help="包名、索引里的 URL，或本地 .deb")
+    ap.add_argument("-y", "--yes", action="store_true", help="多候选时取第一个，不询问")
+    ap.add_argument("--keep", action="store_true", help="保留生成的 txz")
+    ap.add_argument("--no-install", action="store_true", help="只下载转换，不安装")
+    ns = ap.parse_args(args)
+
+    target = ns.target
+    if os.path.isfile(target):
+        return finish_deb(target, ns.keep, ns.no_install)
+
+    cache = os.path.join(STATE_DIR, "cache")
+    if target.startswith(("http://", "https://")):
+        url = target
+        pkg = os.path.basename(url).split("_")[0]
+    else:
+        entries = scan_index(target)
+        if not entries:
+            return die("索引里没有匹配 %s 的包（先检查 ~/.okpkg.conf）" % target)
+        exact = [e for e in entries if e["pkg"] == target]
+        cands = exact or entries
+        ha = host_arch()
+        cands.sort(key=lambda e: (e["arch"] not in (ha, "all"), e["pkg"]))
+        if len(cands) > 1 and not ns.yes:
+            for i, e in enumerate(cands[:20], 1):
+                print("%2d  %-30s %-12s %-10s %s"
+                      % (i, e["pkg"], e["version"], e["arch"], e["url"]))
+            try:
+                pick = int(input("选编号（回车=1）: ") or "1")
+            except (EOFError, ValueError):
+                pick = 1
+            if not 1 <= pick <= min(20, len(cands)):
+                return die("编号超范围")
+            e = cands[pick - 1]
+        else:
+            e = cands[0]
+        url, pkg = e["url"], e["pkg"]
+        print("选中 %s %s %s" % (pkg, e.get("version", ""), e.get("arch", "")))
+
+    target_file = os.path.join(cache, os.path.basename(url))
+    if not (os.path.isfile(target_file) and looks_valid_deb(target_file)):
+        try:
+            download(url, target_file)
+        except Exception as ex:
+            return die("下载失败：%s（%s）" % (url, ex))
+    if not looks_valid_deb(target_file):
+        return die("下载到的不是有效 deb：%s" % url)
+
+    try:
+        rc = finish_deb(target_file, ns.keep, ns.no_install)
+    except Exception as ex:
+        return die("转换失败：%s" % ex)
+    if rc == 0:
+        append_state("DEB.LIST", [url])
+        append_state("look.list", [pkg])
+    return rc
+
+
+# --------------------------------------------------------------------------
+# 入口
+# --------------------------------------------------------------------------
+
+
+def main(argv):
+    if len(argv) == 1:
+        print(__doc__.strip())
+        return 1
+
+    cmd = argv[1]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd == "config":
+        cfg = load_config()
+        print("JX:%s" % ("  (内置缺省：Loongnix 25 官方源)" if cfg.get("_builtin") else ""))
+        print(cfg["JX"] or "  (空)")
+        print("XZAPP:")
+        print(cfg["XZAPP"] or "  (空)")
+        return 0
+    if cmd == "repo":
+        return cmd_repo(argv[2:])
+    if cmd == "xzdeb":
+        return cmd_xzdeb(argv[2:])
+    if cmd == "get":
+        return cmd_get(argv[2:])
+
+    ap = argparse.ArgumentParser(prog="okpkg", add_help=False)
+    ap.add_argument("file")
+    ap.add_argument("--force", action="store_true", help="跳过安全检查")
+    ap.add_argument("--keep", action="store_true", help="把 txz 留在当前目录")
+    ap.add_argument("--dry-run", action="store_true", help="只转换不安装")
+    ns, rest = ap.parse_known_args(argv[1:])
+
+    if cmd in ("convert", "check"):
+        target = rest[0] if rest else None
+        if not target:
+            return die("缺文件参数")
+        if cmd == "check":
+            work = tempfile.mkdtemp(prefix="okpkg.")
+            try:
+                unpack_deb(target, work)
+                hits = scan_danger(os.path.join(work, "root"))
+                if hits:
+                    print("命中 %d 项系统组件：" % len(hits))
+                    for h in hits[:50]:
+                        print("  " + h)
+                    return 1
+                print("未命中系统组件，可以转换。")
+                return 0
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        try:
+            txz = convert(target, keep=True)
+        except Exception as e:
+            return die("转换失败：%s" % e)
+        print(txz)
+        return 0
+
+    deb = ns.file
+    if not os.path.isfile(deb):
+        return die("文件不存在：%s" % deb)
+    try:
+        txz = convert(deb, keep=ns.keep or os.geteuid() != 0)
+    except Exception as e:
+        return die("转换失败：%s" % e)
+    print("已生成 Slackware 包：%s" % txz)
+    if ns.dry_run:
+        return 0
+    if os.geteuid() != 0:
+        print("非 root，未安装；包在当前目录，用 root 执行 installpkg/upgradepkg。",
+              file=sys.stderr)
+        return 1
+    return install_pkg(txz)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except KeyboardInterrupt:
+        sys.exit(130)
