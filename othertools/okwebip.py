@@ -77,7 +77,7 @@ LOG=/var/log/okwebip-client.log
 log() {
     msg="$(date '+%Y-%m-%d %H:%M:%S') $*"
     echo "$msg"
-    [ -w "$LOG" ] && echo "$msg" >> "$LOG"
+    echo "$msg" >> "$LOG" 2>/dev/null
     return 0
 }
 
